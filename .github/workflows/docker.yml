@@ -4,6 +4,9 @@ name: Docker
 # publishes a multi-arch manifest to GHCR (ghcr.io/hgomez/rustytrade):
 #   - push to main        -> the `edge` tag
 #   - push of a vX.Y.Z tag -> the `X.Y.Z` and `latest` tags
+#   - manual dispatch with a `version` input -> the given `X.Y.Z` and
+#     `latest` tags (backfill for an existing release; the build refuses to
+#     run if the source differs from that tag)
 # Each architecture builds on a native runner (ubuntu-24.04 / ubuntu-24.04-arm,
 # no QEMU emulation) and is pushed to GHCR as a per-arch staging tag
 # (`build-amd64` / `build-arm64`); the `publish` job then merges the two
@@ -17,6 +20,16 @@ on:
     branches: ["main", "master"]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Tag the image as this version (without the `v` prefix, e.g. 0.2.1)
+          plus `latest`, instead of the default `edge`. Only meaningful to
+          backfill an image for an existing vX.Y.Z release; the build refuses
+          to run if the checked-out source (src/, Cargo.toml, Cargo.lock)
+          differs from that tag.
+        required: false
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -57,6 +70,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
         with:
           persist-credentials: false
+
+      - name: Verify the requested version matches the checked-out source
+        if: inputs.version != ''
+        run: |
+          git fetch origin tag "v${{ inputs.version }}" --no-tags
+          diff=$(git diff --stat "v${{ inputs.version }}" HEAD -- src Cargo.toml Cargo.lock)
+          if [ -n "$diff" ]; then
+            echo "::error::source differs from v${{ inputs.version }}; refusing to build it as ${{ inputs.version }}"
+            echo "$diff"
+            exit 1
+          fi
 
       - name: Log in to GHCR
         env:
@@ -129,6 +153,9 @@ jobs:
             version="${GITHUB_REF_NAME#v}"
             tag_args=(-t "$image:$version" -t "$image:latest")
             final_tag="$version"
+          elif [ -n "${{ inputs.version }}" ]; then
+            tag_args=(-t "$image:${{ inputs.version }}" -t "$image:latest")
+            final_tag="${{ inputs.version }}"
           else
             tag_args=(-t "$image:edge")
             final_tag="edge"

@@ -745,7 +745,11 @@ packages alongside the tarballs, from the same prebuilt binaries (no
   and records its digest; the `publish` job merges the two digests into the
   final multi-arch manifest with `docker buildx imagetools create`. Tagging
   scheme: `X.Y.Z` + `latest` for a `vX.Y.Z` tag push, `edge` for a push to
-  `main`.
+  `main`. (Backfill: a manual `workflow_dispatch` with a `version` input
+  tags the built image as that version + `latest`; a guard step refuses to
+  build if `src/`/`Cargo.toml`/`Cargo.lock` differ from the matching
+  `vX.Y.Z` tag — used to produce images for releases predating the
+  workflow, without re-tagging or re-running the release workflow.)
 - **Non-root runtime with persisted state.** The image runs as a dedicated
   user and points `XDG_CONFIG_HOME` at `/config`, so the existing
   config/state locations (src/config.rs, src/persist.rs) are mountable as a
