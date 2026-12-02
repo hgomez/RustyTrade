@@ -39,6 +39,16 @@ impl Appearance {
     pub fn parse(value: &str) -> Option<Self> {
         serde_yaml::from_str(value).ok()
     }
+
+    /// The lowercase name, as accepted in the config file and on the command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Appearance::Auto => "auto",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+            Appearance::Transparent => "transparent",
+        }
+    }
 }
 
 /// The `theme:` block of the config file, resolved into every decision the
@@ -133,6 +143,23 @@ impl Settings {
 
 /// The resolved, process-wide appearance, installed by [`init`].
 static THEME: OnceLock<Settings> = OnceLock::new();
+
+/// Environment variable carrying the resolved appearance across the x11
+/// backend's re-exec (`force_x11`): the child re-runs `main` without the CLI
+/// flag (it was stripped from the arguments), so the parent hands it the
+/// already-resolved appearance instead.
+pub const ENV_VAR: &str = "RUSTYTRADE_THEME";
+
+/// The appearance carried by [`ENV_VAR`] (set by the x11 re-exec), if valid.
+pub fn env_override() -> Option<Appearance> {
+    appearance_from_env(std::env::var(ENV_VAR).ok().as_deref())
+}
+
+/// [`env_override`]'s body, split out for tests (`forbid(unsafe_code)` keeps
+/// the suite from mutating the process environment).
+fn appearance_from_env(value: Option<&str>) -> Option<Appearance> {
+    value.and_then(Appearance::parse)
+}
 
 /// Installs the process-wide appearance: the config file's `theme:` block with the
 /// `-theme` CLI override applied, opacity clamped into 0.0..=1.0. Called once from
@@ -428,6 +455,24 @@ mod tests {
         // OnceLock: a second init is ignored — the first one wins.
         init(Settings::default(), None);
         assert_eq!(settings().appearance, Appearance::Light);
+    }
+
+    #[test]
+    fn the_environment_carries_the_resolved_appearance() {
+        // The x11 re-exec passes the resolved appearance through RUSTYTRADE_THEME
+        // (read-only here: `forbid(unsafe_code)` keeps the suite from mutating
+        // the process environment).
+        assert_eq!(appearance_from_env(Some("dark")), Some(Appearance::Dark));
+        assert_eq!(appearance_from_env(Some("light")), Some(Appearance::Light));
+        assert_eq!(appearance_from_env(Some("bogus")), None, "invalid: ignored");
+        assert_eq!(appearance_from_env(None), None, "unset: no override");
+
+        // CLI flag absent, env set by the re-exec parent: the env wins over the
+        // config file.
+        let (override_appearance, _) = parse_override(&argv(&["--chart", "AAPL"]));
+        let resolved = Settings::default()
+            .overridden(override_appearance.or(appearance_from_env(Some("light"))));
+        assert_eq!(resolved.appearance, Appearance::Light);
     }
 
     /// A kit for the fill tests: `Kit::neutral` is a plain token resolution, no

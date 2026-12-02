@@ -1120,11 +1120,15 @@ fn force_x11(args: &[String]) {
         return;
     };
     // `exec` only returns when it failed; on success the process image is replaced.
+    // The resolved appearance rides along in the environment: the child re-runs
+    // `main` with these (theme-free) arguments, and the CLI flag it came from is
+    // gone by then.
     let error = std::process::Command::new(exe)
         .args(args)
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
         .env("RUSTYTRADE_BACKEND_FORCED", "1")
+        .env(theme::ENV_VAR, theme::settings().appearance.as_str())
         .exec();
     eprintln!("rustytrade: x11 re-exec failed, staying on Wayland: {error}");
 }
@@ -1140,7 +1144,12 @@ fn main() {
     // any window opens.
     let (theme_override, args) =
         theme::parse_override(&std::env::args().skip(1).collect::<Vec<_>>());
-    theme::init(config::load().theme.into(), theme_override);
+    // Precedence: command line, then the x11 re-exec's environment variable, then
+    // the config file.
+    theme::init(
+        config::load().theme.into(),
+        theme_override.or_else(theme::env_override),
+    );
 
     // `--chart SYMBOL` runs the chart window standalone (headless snapshots, debugging).
     if let Some(pos) = args.iter().position(|a| a == "--chart") {
