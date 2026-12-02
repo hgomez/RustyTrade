@@ -1,0 +1,6 @@
+# The Docker build only needs the Cargo manifest, the lockfile and the
+# sources; everything else is context ballast (and target/ alone is gigabytes).
+*
+!Cargo.toml
+!Cargo.lock
+!src

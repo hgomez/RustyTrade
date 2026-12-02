@@ -721,3 +721,43 @@ packages alongside the tarballs, from the same prebuilt binaries (no
 - The packaging steps were exercised end-to-end in a local `debian:12`
   container before merging (dpkg-deb control metadata, rpmbuild requires /
   recommends / file list).
+
+## D-025 — Docker images: multi-arch GHCR publishing on a pinned `debian:13-slim`
+
+**Decision:** the app is distributed as a multi-arch container image
+(`ghcr.io/hgomez/rustytrade`, linux/amd64 + linux/arm64) built by a dedicated
+`docker.yml` workflow, on the same principles as the native releases (D-024):
+
+- **One pinned base, two stages.** Both stages of the `Dockerfile` use the
+  same `debian:13-slim` base, pinned by the digest of its manifest list (like
+  the `debian:12` build container in the release workflow), so the binary is
+  compiled against exactly the glibc its runtime image ships. The build stage
+  installs the same toolchain as the release workflow (Rust 1.100 via
+  checksum-verified `rustup-init`, same SHA-256 values — the Dockerfile and
+  `release.yml` must be bumped together); the runtime stage carries the
+  binary plus the Wayland/X11 libraries winit `dlopen()`s — the same list as
+  the `.deb` `Depends` (D-024) — and `ca-certificates` for the Yahoo HTTPS
+  endpoints.
+- **Native per-arch builds, manifest merge.** Each architecture builds on its
+  own native runner (`ubuntu-24.04`, `ubuntu-24.04-arm`) — no QEMU emulation,
+  which would make a Rust LTO build take an hour or more. Each job pushes its
+  image to GHCR under a per-arch staging tag (`build-amd64`/`build-arm64`)
+  and records its digest; the `publish` job merges the two digests into the
+  final multi-arch manifest with `docker buildx imagetools create`. Tagging
+  scheme: `X.Y.Z` + `latest` for a `vX.Y.Z` tag push, `edge` for a push to
+  `main`.
+- **Non-root runtime with persisted state.** The image runs as a dedicated
+  user and points `XDG_CONFIG_HOME` at `/config`, so the existing
+  config/state locations (src/config.rs, src/persist.rs) are mountable as a
+  single volume. The image ships the release binary *without* Rune's
+  `tooling` feature (D-019's headless CLI is a debug-build feature), so
+  `--snap` runs are not available inside the container; CI therefore smoke
+  tests the pushed image by resolving every shared library against the
+  dynamic loader (`ld-linux --list`), the strongest display-free check.
+- **Build cache.** The Docker build uses BuildKit cache mounts for the cargo
+  registry/git/target directories and the workflow exports layers to the GHA
+  build cache, so pushes to `main` only recompile what changed.
+- **Security gate untouched.** The workflow uses only official GitHub
+  actions (checkout, artifact upload/download) plus the preinstalled Docker
+  CLI, so the Plumber allowlist (D-019) needed no change; GHCR login goes
+  through `docker login --password-stdin` with the job's own token.

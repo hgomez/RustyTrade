@@ -28,6 +28,37 @@ Headless verification (no display needed):
 cargo run -- --snap target/rustytrade.png --tree
 ```
 
+## Docker
+
+The [`Dockerfile`](Dockerfile) is a two-stage build on a digest-pinned
+`debian:13-slim` base: the build stage installs the same toolchain as the
+release workflow (Rust 1.100 via checksum-verified `rustup-init`), the runtime
+stage ships the binary with exactly the Wayland/X11 libraries winit dlopen()s.
+
+Build locally (host architecture only, ~5 minutes):
+
+```sh
+docker build -t rustytrade:local .
+docker run --rm --entrypoint /lib64/ld-linux-x86-64.so.2 rustytrade:local \
+  --list /usr/bin/rustytrade   # linkage smoke test
+```
+
+Both `linux/amd64` and `linux/arm64` are built and published by
+[`.github/workflows/docker.yml`](.github/workflows/docker.yml) on pushes to
+`main` (tag `edge`) and on `vX.Y.Z` tags (tags `X.Y.Z` + `latest`): each
+architecture builds on a native runner (no QEMU) and is pushed to GHCR as a
+staging tag (`build-amd64`/`build-arm64`), then the `publish` job merges the
+two digests into the final multi-arch manifest with
+`docker buildx imagetools create`. To build both architectures locally you
+would need `docker buildx` with QEMU binfmt — but the emulated Rust/LTO build
+takes an hour or more, so prefer the workflow.
+
+Bumping the pinned base: re-pin both `FROM` lines to the new digest of the
+`debian:13-slim` manifest list (`skopeo inspect --raw
+docker://debian:13-slim | sha256sum`). The rustup-init checksums must stay in
+sync with the `build-linux` job of the release workflow — bump the Dockerfile
+and `.github/workflows/release.yml` together.
+
 ## Pre-release checklist
 
 Run the full verification before tagging:
