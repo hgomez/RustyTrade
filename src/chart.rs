@@ -52,19 +52,21 @@ pub struct AnalysisToggles {
     pub channel: bool,
     /// Candlestick pattern markers and the footer list.
     pub patterns: bool,
+    /// Chart-pattern figures (double tops, triangles, flags, ...).
+    pub chart_patterns: bool,
 }
 
 impl AnalysisToggles {
     /// Whether any analysis is active (the overlay is built at all).
     pub fn any(self) -> bool {
-        self.levels || self.channel || self.patterns
+        self.levels || self.channel || self.patterns || self.chart_patterns
     }
 
-    /// Whether the plot's scale must widen to the wick extremes (levels and
-    /// channel rails can sit outside the close range; pattern markers sit on
-    /// closes and need no widening).
+    /// Whether the plot's scale must widen to the wick extremes (levels,
+    /// channel rails and figure outlines can sit outside the close range;
+    /// pattern markers sit on closes and need no widening).
     pub fn widens_scale(self) -> bool {
-        self.levels || self.channel
+        self.levels || self.channel || self.chart_patterns
     }
 }
 
@@ -605,6 +607,7 @@ struct AnalysisOverlay {
     levels: Vec<analysis::Level>,
     channel: Option<analysis::Channel>,
     patterns: Vec<analysis::Pattern>,
+    figures: Vec<analysis::FigureMatch>,
 }
 
 fn build_overlay(candles: &[provider::Candle], toggles: AnalysisToggles) -> AnalysisOverlay {
@@ -623,6 +626,11 @@ fn build_overlay(candles: &[provider::Candle], toggles: AnalysisToggles) -> Anal
         },
         patterns: if toggles.patterns {
             analysis::patterns(candles)
+        } else {
+            Vec::new()
+        },
+        figures: if toggles.chart_patterns {
+            analysis::chart_patterns(candles)
         } else {
             Vec::new()
         },
@@ -833,6 +841,56 @@ fn draw_overlay(
             Color { a: 0.9, ..base },
         );
     }
+    // Chart-pattern figures: outline polylines (plus the neckline or second
+    // boundary as a fainter secondary line).
+    if points.len() > 1 {
+        let step = (PLOT_W - 2.0 * PLOT_PAD) / (points.len() - 1) as f32;
+        let to_x = |index: usize| PLOT_PAD + index as f32 * step;
+        for figure in &overlay.figures {
+            let base = if figure.kind.is_bullish() {
+                colors.support
+            } else if figure.kind.is_bearish() {
+                colors.resistance
+            } else {
+                colors.channel
+            };
+            shape = polyline(
+                shape,
+                &figure.points,
+                &to_x,
+                &to_y,
+                1.5,
+                Color { a: 0.7, ..base },
+            );
+            if figure.secondary.len() > 1 {
+                shape = polyline(
+                    shape,
+                    &figure.secondary,
+                    &to_x,
+                    &to_y,
+                    1.0,
+                    Color { a: 0.4, ..base },
+                );
+            }
+        }
+    }
+    shape
+}
+
+/// Strokes a figure outline: `points` are `(candle index, price)` pairs.
+fn polyline(
+    shape: Shape,
+    points: &[(usize, f64)],
+    to_x: &impl Fn(usize) -> f32,
+    to_y: &impl Fn(f64) -> f32,
+    width: f32,
+    color: Color,
+) -> Shape {
+    let xy = |p: &(usize, f64)| [to_x(p.0), to_y(p.1)];
+    let mut shape = shape;
+    for pair in points.windows(2) {
+        shape = shape.line(xy(&pair[0]), xy(&pair[1]), width, LineCap::Round, color);
+    }
     shape
 }
 
@@ -986,28 +1044,57 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         bounds(&closes)
     };
     let overlay = (s.analysis.any() && plotted).then(|| build_overlay(&s.candles, s.analysis));
-    // Footer texts are computed before the overlay moves into the canvas memo.
-    let pattern_texts: Vec<(String, bool)> = overlay
-        .as_ref()
-        .map(|o| {
-            o.patterns
-                .iter()
-                .rev()
-                .take(3)
-                .filter_map(|p| {
-                    let candle = s.candles.get(p.index)?;
-                    Some((
-                        format!(
-                            "{} \u{b7} {}",
-                            p.kind.label(),
-                            time::format_timestamp(candle.time, intraday)
-                        ),
-                        p.kind.is_bullish(),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Footer texts are computed before the overlay moves into the canvas memo:
+    // the latest candlestick patterns and chart-pattern figures, newest first,
+    // with a tone (green bullish, red bearish, blue direction-neutral).
+    enum FooterTone {
+        Bullish,
+        Bearish,
+        Neutral,
+    }
+    let mut footer: Vec<(String, FooterTone, usize)> = Vec::new();
+    if let Some(overlay) = overlay.as_ref() {
+        for pattern in overlay.patterns.iter().rev().take(3) {
+            let Some(candle) = s.candles.get(pattern.index) else {
+                continue;
+            };
+            footer.push((
+                format!(
+                    "{} \u{b7} {}",
+                    pattern.kind.label(),
+                    time::format_timestamp(candle.time, intraday)
+                ),
+                if pattern.kind.is_bullish() {
+                    FooterTone::Bullish
+                } else {
+                    FooterTone::Bearish
+                },
+                pattern.index,
+            ));
+        }
+        for figure in overlay.figures.iter().rev().take(3) {
+            let Some(candle) = s.candles.get(figure.end) else {
+                continue;
+            };
+            footer.push((
+                format!(
+                    "{} \u{b7} {}",
+                    figure.kind.label(),
+                    time::format_timestamp(candle.time, intraday)
+                ),
+                if figure.kind.is_bullish() {
+                    FooterTone::Bullish
+                } else if figure.kind.is_bearish() {
+                    FooterTone::Bearish
+                } else {
+                    FooterTone::Neutral
+                },
+                figure.end,
+            ));
+        }
+    }
+    footer.sort_by_key(|entry| std::cmp::Reverse(entry.2));
+    footer.truncate(5);
     let legend = if plotted {
         axis_legend(&s.candles, scale)
     } else {
@@ -1252,20 +1339,16 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         );
     }
 
-    // The most recent candlestick patterns, newest first, dated and coloured
-    // by direction (green bullish, red bearish).
-    if !pattern_texts.is_empty() {
+    // The most recent candlestick patterns and figures, newest first.
+    if !footer.is_empty() {
         let mut strip = row().key("pattern-strip").w_full().gap(12.0);
-        for (label, bullish) in &pattern_texts {
-            strip = strip.child(
-                text(label.clone())
-                    .font(k.ty.text_small)
-                    .color(if *bullish {
-                        k.c.success.fg
-                    } else {
-                        k.c.danger.fg
-                    }),
-            );
+        for (label, tone, _) in &footer {
+            let color = match tone {
+                FooterTone::Bullish => k.c.success.fg,
+                FooterTone::Bearish => k.c.danger.fg,
+                FooterTone::Neutral => k.c.info.fg,
+            };
+            strip = strip.child(text(label.clone()).font(k.ty.text_small).color(color));
         }
         body = body.child(strip);
     }
@@ -1301,6 +1384,9 @@ fn analysis_menu(s: &ChartState, k: &Kit, layer: &mut Vec<El>) -> El {
         }))
         .item(check("Candlestick patterns", s.analysis.patterns, |a| {
             a.patterns = !a.patterns
+        }))
+        .item(check("Chart patterns", s.analysis.chart_patterns, |a| {
+            a.chart_patterns = !a.chart_patterns
         }))
         .build(k, layer)
 }
@@ -1656,6 +1742,7 @@ mod tests {
                 levels: true,
                 channel: true,
                 patterns: true,
+                chart_patterns: true,
             },
         );
         assert_eq!(overlay.patterns.len(), 2, "{:?}", overlay.patterns);
@@ -1727,6 +1814,7 @@ mod tests {
             "Support / Resistance",
             "Trend channel",
             "Candlestick patterns",
+            "Chart patterns",
         ] {
             assert!(
                 texts.iter().any(|t| t == label),
@@ -1782,6 +1870,7 @@ mod tests {
         assert_eq!(overlay.patterns.len(), 2);
         assert_eq!(overlay.channel, None);
         assert!(overlay.levels.is_empty());
+        assert!(overlay.figures.is_empty());
         // Only the channel: no pattern markers.
         let overlay = build_overlay(
             &candles,
@@ -1792,6 +1881,62 @@ mod tests {
         );
         assert!(overlay.channel.is_some());
         assert!(overlay.patterns.is_empty());
+
+        // Only chart patterns: the double top of this series shows up, the
+        // other families stay empty.
+        let candles = piecewise(&[
+            (0, 19.5),
+            (5, 20.0),
+            (10, 16.0),
+            (15, 20.2),
+            (20, 14.0),
+            (24, 14.5),
+        ]);
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                chart_patterns: true,
+                ..AnalysisToggles::default()
+            },
+        );
+        assert!(overlay.levels.is_empty());
+        assert!(overlay.channel.is_none());
+        assert!(overlay.patterns.is_empty());
+        assert!(
+            overlay
+                .figures
+                .iter()
+                .any(|f| f.kind == analysis::ChartPattern::DoubleTop),
+            "figures: {:?}",
+            overlay.figures
+        );
+    }
+
+    /// Builds candles from a piecewise-linear close path `(index, close)`. The
+    /// wicks straddle the path by a fixed margin, so the path's local
+    /// extremes are the swing pivots.
+    fn piecewise(anchor: &[(usize, f64)]) -> Vec<provider::Candle> {
+        let n = anchor.last().expect("anchor").0 + 1;
+        let mut closes = vec![0.0; n];
+        for pair in anchor.windows(2) {
+            let (i0, p0) = (pair[0].0, pair[0].1);
+            let (i1, p1) = (pair[1].0, pair[1].1);
+            let span = (i1 - i0) as f64;
+            for (i, close) in closes.iter_mut().enumerate().take(i1 + 1).skip(i0) {
+                *close = p0 + (i - i0) as f64 / span * (p1 - p0);
+            }
+        }
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &close)| provider::Candle {
+                time: 86_400 * i as i64,
+                open: close,
+                high: close + 0.4,
+                low: close - 0.4,
+                close,
+            })
+            .collect()
     }
 
     #[test]

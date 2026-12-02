@@ -330,6 +330,508 @@ fn engulfing(prev: &Candle, candle: &Candle) -> Option<PatternKind> {
     }
 }
 
+// --- Chart patterns (figures) -------------------------------------------------
+
+/// Reversal and continuation figures traced by the price (chart patterns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartPattern {
+    HeadAndShoulders,
+    InverseHeadAndShoulders,
+    DoubleTop,
+    DoubleBottom,
+    AscendingTriangle,
+    DescendingTriangle,
+    SymmetricalTriangle,
+    BullishFlag,
+    BearishFlag,
+    BullishPennant,
+    BearishPennant,
+    CupAndHandle,
+}
+
+impl ChartPattern {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ChartPattern::HeadAndShoulders => "Head and shoulders",
+            ChartPattern::InverseHeadAndShoulders => "Inverse head and shoulders",
+            ChartPattern::DoubleTop => "Double top",
+            ChartPattern::DoubleBottom => "Double bottom",
+            ChartPattern::AscendingTriangle => "Ascending triangle",
+            ChartPattern::DescendingTriangle => "Descending triangle",
+            ChartPattern::SymmetricalTriangle => "Symmetrical triangle",
+            ChartPattern::BullishFlag => "Bullish flag",
+            ChartPattern::BearishFlag => "Bearish flag",
+            ChartPattern::BullishPennant => "Bullish pennant",
+            ChartPattern::BearishPennant => "Bearish pennant",
+            ChartPattern::CupAndHandle => "Cup and handle",
+        }
+    }
+
+    pub fn is_bullish(&self) -> bool {
+        matches!(
+            self,
+            ChartPattern::InverseHeadAndShoulders
+                | ChartPattern::DoubleBottom
+                | ChartPattern::AscendingTriangle
+                | ChartPattern::BullishFlag
+                | ChartPattern::BullishPennant
+                | ChartPattern::CupAndHandle
+        )
+    }
+
+    pub fn is_bearish(&self) -> bool {
+        matches!(
+            self,
+            ChartPattern::HeadAndShoulders
+                | ChartPattern::DoubleTop
+                | ChartPattern::DescendingTriangle
+                | ChartPattern::BearishFlag
+                | ChartPattern::BearishPennant
+        )
+    }
+}
+
+/// Two tops/bottoms within this relative tolerance form a double top/bottom.
+pub const DOUBLE_EXTREME_TOLERANCE_PCT: f64 = 0.02;
+/// The valley between a double top's peaks (the rim between a double bottom's
+/// lows) must sit at least this far from the extremes.
+pub const DOUBLE_VALLEY_DEPTH_PCT: f64 = 0.03;
+/// H&S: the head must clear the shoulders' mean by this much.
+pub const HEAD_DEPTH_PCT: f64 = 0.01;
+/// H&S: the shoulders stay within this tolerance of each other.
+pub const SHOULDER_TOLERANCE_PCT: f64 = 0.03;
+/// A triangle boundary line whose total change stays within this is "flat".
+pub const TRIANGLE_LINE_TOLERANCE_PCT: f64 = 0.03;
+/// Flag/pennant: pole length bounds (candles) and minimal move.
+pub const POLE_MIN: usize = 5;
+pub const POLE_MAX: usize = 20;
+pub const POLE_MOVE_PCT: f64 = 0.05;
+/// Flag/pennant: consolidation length bounds (candles) and max range as a
+/// fraction of the pole's move.
+pub const FLAG_MIN: usize = 3;
+pub const FLAG_MAX: usize = 15;
+pub const FLAG_RANGE_FRACTION: f64 = 0.5;
+/// Flag: the consolidation's drift per candle stays within this fraction of
+/// the pole's slope, so slow reversals (recoveries) are not read as flags.
+pub const FLAG_DRIFT_FRACTION: f64 = 0.25;
+/// Pennant: the second half's range must be at least this much smaller than
+/// the first half's for the consolidation to converge.
+pub const PENNANT_CONVERGENCE: f64 = 1.3;
+/// Cup and handle: cup window length bounds and shape thresholds.
+pub const CUP_MIN: usize = 12;
+pub const CUP_MAX: usize = 80;
+pub const CUP_DEPTH_PCT: f64 = 0.05;
+pub const CUP_RIM_TOLERANCE_PCT: f64 = 0.02;
+pub const CUP_HANDLE_DEPTH_PCT: f64 = 0.01;
+pub const CUP_HANDLE_MAX: usize = 10;
+
+/// A detected chart pattern: its outline as `(candle index, price)` points in
+/// drawing order, an optional secondary line (neckline, triangle boundary)
+/// and the candle span it covers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FigureMatch {
+    pub kind: ChartPattern,
+    pub points: Vec<(usize, f64)>,
+    pub secondary: Vec<(usize, f64)>,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Scans the series for chart patterns (reversal figures from swing pivots,
+/// continuation figures from the close path), ordered by start index.
+pub fn chart_patterns(candles: &[Candle]) -> Vec<FigureMatch> {
+    chart_patterns_with_lookback(candles, PIVOT_LOOKBACK)
+}
+
+/// [`chart_patterns`] with an explicit pivot lookback (tests use small windows).
+pub fn chart_patterns_with_lookback(candles: &[Candle], lookback: usize) -> Vec<FigureMatch> {
+    let swings = swings_with_lookback(candles, lookback);
+    let mut out = Vec::new();
+    out.extend(double_extremes(&swings, candles, SwingKind::High));
+    out.extend(double_extremes(&swings, candles, SwingKind::Low));
+    out.extend(head_and_shoulders(&swings, candles, false));
+    out.extend(head_and_shoulders(&swings, candles, true));
+    out.extend(triangles(&swings, candles));
+    out.extend(flags_and_pennants(candles));
+    out.extend(cups_and_handles(candles));
+    out.sort_by_key(|f| f.start);
+    out
+}
+
+/// Double tops or double bottoms: two consecutive swing extremes within
+/// [`DOUBLE_EXTREME_TOLERANCE_PCT`], with the move between them (valley or
+/// rebound) at least [`DOUBLE_VALLEY_DEPTH_PCT`] away.
+fn double_extremes(swings: &[Swing], candles: &[Candle], kind: SwingKind) -> Vec<FigureMatch> {
+    let pattern = if kind == SwingKind::High {
+        ChartPattern::DoubleTop
+    } else {
+        ChartPattern::DoubleBottom
+    };
+    let extremes: Vec<&Swing> = swings.iter().filter(|s| s.kind == kind).collect();
+    let mut out = Vec::new();
+    for pair in extremes.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let mean = (a.price + b.price) / 2.0;
+        if (a.price - b.price).abs() > DOUBLE_EXTREME_TOLERANCE_PCT * mean {
+            continue;
+        }
+        // The move between the extremes: lowest low (tops) or highest high
+        // (bottoms) of the span.
+        let (mid_index, mid_price) = candles[a.index..=b.index]
+            .iter()
+            .enumerate()
+            .map(|(k, c)| {
+                let price = if kind == SwingKind::High {
+                    c.low
+                } else {
+                    c.high
+                };
+                (a.index + k, price)
+            })
+            .reduce(|a, b| if cmp_extreme(a.1, b.1, kind) { a } else { b })
+            .unwrap_or((a.index, a.price));
+        let far_enough = if kind == SwingKind::High {
+            mid_price <= mean * (1.0 - DOUBLE_VALLEY_DEPTH_PCT)
+        } else {
+            mid_price >= mean * (1.0 + DOUBLE_VALLEY_DEPTH_PCT)
+        };
+        if !far_enough {
+            continue;
+        }
+        out.push(FigureMatch {
+            kind: pattern,
+            points: vec![
+                (a.index, a.price),
+                (mid_index, mid_price),
+                (b.index, b.price),
+            ],
+            secondary: Vec::new(),
+            start: a.index,
+            end: b.index,
+        });
+    }
+    out
+}
+
+/// `true` when `a` is the more extreme of the two prices for `kind`.
+fn cmp_extreme(a: f64, b: f64, kind: SwingKind) -> bool {
+    if kind == SwingKind::High {
+        a <= b
+    } else {
+        a >= b
+    }
+}
+
+/// Head and shoulders (or the inverse): three consecutive swing extremes
+/// where the middle one clears the shoulders' mean by [`HEAD_DEPTH_PCT`] and
+/// the shoulders stay within [`SHOULDER_TOLERANCE_PCT`]. The secondary line
+/// is the neckline through the two opposite extremes between them.
+fn head_and_shoulders(swings: &[Swing], candles: &[Candle], inverse: bool) -> Vec<FigureMatch> {
+    let want = if inverse {
+        SwingKind::Low
+    } else {
+        SwingKind::High
+    };
+    let pattern = if inverse {
+        ChartPattern::InverseHeadAndShoulders
+    } else {
+        ChartPattern::HeadAndShoulders
+    };
+    let extremes: Vec<&Swing> = swings.iter().filter(|s| s.kind == want).collect();
+    let mut out = Vec::new();
+    for triple in extremes.windows(3) {
+        let (left, head, right) = (triple[0], triple[1], triple[2]);
+        let shoulders_mean = (left.price + right.price) / 2.0;
+        let head_clears = if inverse {
+            head.price <= shoulders_mean * (1.0 - HEAD_DEPTH_PCT)
+        } else {
+            head.price >= shoulders_mean * (1.0 + HEAD_DEPTH_PCT)
+        };
+        if !head_clears
+            || (left.price - right.price).abs() > SHOULDER_TOLERANCE_PCT * shoulders_mean
+        {
+            continue;
+        }
+        // Neckline anchors: the opposite extremes between the shoulders and
+        // the head.
+        let opposite = |span: (usize, usize)| {
+            candles[span.0..=span.1]
+                .iter()
+                .enumerate()
+                .map(|(k, c)| {
+                    let price = if inverse { c.high } else { c.low };
+                    (span.0 + k, price)
+                })
+                .reduce(|a, b| if cmp_extreme(a.1, b.1, want) { a } else { b })
+                .unwrap_or((span.0, head.price))
+        };
+        let v1 = opposite((left.index, head.index));
+        let v2 = opposite((head.index, right.index));
+        out.push(FigureMatch {
+            kind: pattern,
+            points: vec![
+                (left.index, left.price),
+                (head.index, head.price),
+                (right.index, right.price),
+            ],
+            secondary: vec![v1, v2],
+            start: left.index,
+            end: right.index,
+        });
+    }
+    out
+}
+
+/// Triangles: the boundaries traced by the swing highs and the swing lows
+/// (each fitted by its first and last point, needing three swings at least).
+/// Flat highs with rising lows make an ascending triangle; falling highs with
+/// flat lows a descending one; converging both a symmetrical one.
+fn triangles(swings: &[Swing], _candles: &[Candle]) -> Vec<FigureMatch> {
+    let highs: Vec<&Swing> = swings
+        .iter()
+        .filter(|s| s.kind == SwingKind::High)
+        .collect();
+    let lows: Vec<&Swing> = swings.iter().filter(|s| s.kind == SwingKind::Low).collect();
+    if highs.len() < 3 || lows.len() < 3 {
+        return Vec::new();
+    }
+    let (h_first, h_last) = (highs[0], highs[highs.len() - 1]);
+    let (l_first, l_last) = (lows[0], lows[lows.len() - 1]);
+    if h_last.price <= 0.0 || l_last.price <= 0.0 {
+        return Vec::new();
+    }
+    let high_change = (h_last.price - h_first.price) / h_first.price;
+    let low_change = (l_last.price - l_first.price) / l_first.price;
+    let tol = TRIANGLE_LINE_TOLERANCE_PCT;
+    let flat = |change: f64| change.abs() < tol;
+    let kind = if high_change <= -tol && low_change >= tol {
+        ChartPattern::SymmetricalTriangle
+    } else if flat(high_change) && low_change >= tol {
+        ChartPattern::AscendingTriangle
+    } else if high_change <= -tol && flat(low_change) {
+        ChartPattern::DescendingTriangle
+    } else {
+        return Vec::new();
+    };
+    vec![FigureMatch {
+        kind,
+        points: vec![(h_first.index, h_first.price), (h_last.index, h_last.price)],
+        secondary: vec![(l_first.index, l_first.price), (l_last.index, l_last.price)],
+        start: h_first.index.min(l_first.index),
+        end: h_last.index.max(l_last.index),
+    }]
+}
+
+/// Flags and pennants: a strong move (the pole) followed by a short, narrow
+/// consolidation against the pole (flag) or converging (pennant). Scans left
+/// to right and resumes after each match so consolidations do not stack.
+fn flags_and_pennants(candles: &[Candle]) -> Vec<FigureMatch> {
+    let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+    let n = closes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + POLE_MIN < n {
+        match flag_at(&closes, i) {
+            Some(m) => {
+                i = m.end;
+                out.push(m);
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// Finds a flag/pennant whose pole starts at candle `i`, if any. The pole is
+/// anchored on the local extreme within [`POLE_MAX`] candles (not just the
+/// first candle clearing the move threshold), and the consolidation follows
+/// that extreme.
+fn flag_at(closes: &[f64], i: usize) -> Option<FigureMatch> {
+    let n = closes.len();
+    for pole_len in POLE_MIN..=POLE_MAX {
+        let candidate = i + pole_len;
+        if candidate >= n {
+            break;
+        }
+        let base = closes[i];
+        if base <= 0.0 {
+            continue;
+        }
+        let motion = (closes[candidate] - base) / base;
+        if motion.abs() < POLE_MOVE_PCT {
+            continue;
+        }
+        // Anchor the pole on its extreme (highest high for a rally, lowest
+        // low for a sell-off) within the scan window.
+        let scan_end = (i + POLE_MAX).min(n - 1);
+        let (pole_end, extreme) = closes[i..=scan_end]
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| (i + k, c))
+            .reduce(|a, b| {
+                if (b.1 - a.1).signum() == motion.signum() {
+                    b
+                } else {
+                    a
+                }
+            })?;
+        let motion = (extreme - base) / base;
+        if motion.abs() < POLE_MOVE_PCT {
+            continue;
+        }
+        let max_range = FLAG_RANGE_FRACTION * motion.abs() * base;
+        let pole_slope = (extreme - base) / (pole_end - i) as f64;
+        for end in (pole_end + FLAG_MIN)..=(pole_end + FLAG_MAX).min(n - 1) {
+            let window = &closes[pole_end..=end];
+            let (wmin, wmax) = window_range(window);
+            if wmax - wmin > max_range {
+                continue;
+            }
+            // Pennant when the consolidation converges; a flag when it drifts
+            // gently against the pole.
+            let mid = window.len() / 2;
+            let (first_min, first_max) = window_range(&window[..mid]);
+            let (second_min, second_max) = window_range(&window[mid..]);
+            let bull = motion > 0.0;
+            let kind = if (second_max - second_min) * PENNANT_CONVERGENCE < first_max - first_min {
+                if bull {
+                    ChartPattern::BullishPennant
+                } else {
+                    ChartPattern::BearishPennant
+                }
+            } else {
+                let points: Vec<(f64, f64)> = window
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &y)| (k as f64, y))
+                    .collect();
+                let drift = slope_of(&points);
+                if drift == 0.0
+                    || drift.signum() != -motion.signum()
+                    || drift.abs() > FLAG_DRIFT_FRACTION * pole_slope.abs()
+                {
+                    continue;
+                }
+                if bull {
+                    ChartPattern::BullishFlag
+                } else {
+                    ChartPattern::BearishFlag
+                }
+            };
+            return Some(FigureMatch {
+                kind,
+                points: vec![(i, base), (pole_end, extreme), (end, closes[end])],
+                secondary: Vec::new(),
+                start: i,
+                end,
+            });
+        }
+    }
+    None
+}
+
+/// Cups and handles: a rounded bottom (close falls at least
+/// [`CUP_DEPTH_PCT`], bottoms out in the middle of the window and recovers to
+/// near the left rim) followed by a shallow pullback (the handle). Scans left
+/// to right and resumes after each match.
+fn cups_and_handles(candles: &[Candle]) -> Vec<FigureMatch> {
+    let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+    let n = closes.len();
+    let mut out = Vec::new();
+    let mut s = 0;
+    while s + CUP_MIN < n {
+        match cup_at(&closes, s) {
+            Some(m) => {
+                s = m.end;
+                out.push(m);
+            }
+            None => s += 1,
+        }
+    }
+    out
+}
+
+/// Finds a cup whose left rim sits at candle `s`, if any.
+fn cup_at(closes: &[f64], s: usize) -> Option<FigureMatch> {
+    let n = closes.len();
+    for w in CUP_MIN..=CUP_MAX {
+        let e = s + w;
+        if e >= n {
+            break;
+        }
+        let start = closes[s];
+        if start <= 0.0 {
+            continue;
+        }
+        let end = closes[e];
+        if (end - start).abs() > CUP_RIM_TOLERANCE_PCT * start {
+            continue;
+        }
+        // The bottom must sit in the middle half of the window.
+        let (mid_lo, mid_hi) = (s + w / 4, s + 3 * w / 4);
+        let Some((mi, mval)) = closes[mid_lo..=mid_hi]
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(k, v)| (mid_lo + k, *v))
+        else {
+            continue;
+        };
+        if (start - mval) / start < CUP_DEPTH_PCT {
+            continue;
+        }
+        // Rounded: fall into the cup, climb out of it.
+        let pts = |span: (usize, usize)| {
+            closes[span.0..=span.1]
+                .iter()
+                .enumerate()
+                .map(|(k, &y)| (k as f64, y))
+                .collect::<Vec<_>>()
+        };
+        if slope_of(&pts((s, mi))) >= 0.0 || slope_of(&pts((mi, e))) <= 0.0 {
+            continue;
+        }
+        // The handle: a shallow pullback right after the cup.
+        let Some(k) = (e + 1..=(e + CUP_HANDLE_MAX).min(n - 1))
+            .find(|&k| closes[k] <= end * (1.0 - CUP_HANDLE_DEPTH_PCT))
+        else {
+            continue;
+        };
+        return Some(FigureMatch {
+            kind: ChartPattern::CupAndHandle,
+            points: vec![(s, start), (mi, mval), (e, end), (k, closes[k])],
+            secondary: Vec::new(),
+            start: s,
+            end: k,
+        });
+    }
+    None
+}
+
+fn window_range(values: &[f64]) -> (f64, f64) {
+    let min = values.iter().cloned().fold(f64::INFINITY, f64::min);
+    let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    (min, max)
+}
+
+/// Least-squares slope of `(x, y)` points.
+fn slope_of(points: &[(f64, f64)]) -> f64 {
+    let n = points.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mean_x = points.iter().map(|p| p.0).sum::<f64>() / n as f64;
+    let mean_y = points.iter().map(|p| p.1).sum::<f64>() / n as f64;
+    let mut cov = 0.0;
+    let mut var = 0.0;
+    for (x, y) in points {
+        let dx = x - mean_x;
+        cov += dx * (y - mean_y);
+        var += dx * dx;
+    }
+    if var == 0.0 { 0.0 } else { cov / var }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +853,163 @@ mod tests {
                 $(candle(0, $open, $high, $low, $close)),*
             ]
         }};
+    }
+
+    // --- Chart patterns (figures) --------------------------------------------
+
+    /// A series from close values; wicks mirror the close (doji candles).
+    fn path(closes: &[f64]) -> Vec<Candle> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| candle(i as i64, c, c, c, c))
+            .collect()
+    }
+
+    fn one(figures: &[FigureMatch], kind: ChartPattern) -> FigureMatch {
+        let found: Vec<&FigureMatch> = figures.iter().filter(|f| f.kind == kind).collect();
+        assert_eq!(found.len(), 1, "expected one {kind:?}: {figures:?}");
+        found[0].clone()
+    }
+
+    #[test]
+    fn detects_a_double_top_and_a_double_bottom() {
+        // M shape: peaks 20 / 20.1, valley 16 (20 % below).
+        let figures = chart_patterns_with_lookback(&path(&[15.0, 20.0, 16.0, 20.1, 15.0]), 1);
+        let top = one(&figures, ChartPattern::DoubleTop);
+        assert_eq!(
+            top.points,
+            vec![(1, 20.0), (2, 16.0), (3, 20.1)],
+            "the outline traces the M"
+        );
+        assert!(ChartPattern::DoubleTop.is_bearish());
+
+        // W shape: lows 10 / 10.05, rebound 14.
+        let figures = chart_patterns_with_lookback(&path(&[15.0, 10.0, 14.0, 10.05, 15.0]), 1);
+        let bottom = one(&figures, ChartPattern::DoubleBottom);
+        assert_eq!(bottom.points[0], (1, 10.0));
+        assert!(ChartPattern::DoubleBottom.is_bullish());
+    }
+
+    #[test]
+    fn rejects_a_double_top_without_a_deep_enough_valley() {
+        // Peaks 20 / 20.1 but the valley only 1 % below: not a double top.
+        let figures = chart_patterns_with_lookback(&path(&[19.0, 20.0, 19.8, 20.1, 19.5]), 1);
+        assert!(figures.iter().all(|f| f.kind != ChartPattern::DoubleTop));
+    }
+
+    #[test]
+    fn detects_head_and_shoulders_and_its_inverse() {
+        // Shoulders 19 / 19.2, head 21, neckline through 17 / 17.5.
+        let figures =
+            chart_patterns_with_lookback(&path(&[15.0, 19.0, 17.0, 21.0, 17.5, 19.2, 16.0]), 1);
+        let hs = one(&figures, ChartPattern::HeadAndShoulders);
+        assert_eq!(
+            hs.points,
+            vec![(1, 19.0), (3, 21.0), (5, 19.2)],
+            "left shoulder, head, right shoulder"
+        );
+        assert_eq!(hs.secondary, vec![(2, 17.0), (4, 17.5)], "neckline");
+        assert!(ChartPattern::HeadAndShoulders.is_bearish());
+
+        // Inverse: lows 17 / 17.05, head at 15.
+        let figures =
+            chart_patterns_with_lookback(&path(&[18.0, 17.0, 19.0, 15.0, 19.2, 17.05, 17.5]), 1);
+        one(&figures, ChartPattern::InverseHeadAndShoulders);
+        assert!(ChartPattern::InverseHeadAndShoulders.is_bullish());
+    }
+
+    #[test]
+    fn detects_the_three_triangles() {
+        // Converging highs and lows: symmetrical.
+        let figures = chart_patterns_with_lookback(
+            &path(&[15.0, 20.0, 10.5, 19.0, 11.3, 18.0, 12.1, 13.0]),
+            1,
+        );
+        let t = one(&figures, ChartPattern::SymmetricalTriangle);
+        assert_eq!(t.points, vec![(1, 20.0), (5, 18.0)], "upper boundary");
+        assert_eq!(t.secondary, vec![(2, 10.5), (6, 12.1)], "lower boundary");
+        assert!(!ChartPattern::SymmetricalTriangle.is_bullish());
+        assert!(!ChartPattern::SymmetricalTriangle.is_bearish());
+
+        // Flat highs, rising lows: ascending (a double top also matches here:
+        // the two close peaks are within tolerance).
+        let figures = chart_patterns_with_lookback(
+            &path(&[19.0, 20.0, 18.0, 20.1, 18.6, 20.05, 19.2, 19.5]),
+            1,
+        );
+        one(&figures, ChartPattern::AscendingTriangle);
+        assert!(ChartPattern::AscendingTriangle.is_bullish());
+
+        // Falling highs, flat lows: descending.
+        let figures = chart_patterns_with_lookback(
+            &path(&[16.0, 20.0, 12.0, 19.0, 12.05, 18.2, 12.1, 13.0]),
+            1,
+        );
+        one(&figures, ChartPattern::DescendingTriangle);
+        assert!(ChartPattern::DescendingTriangle.is_bearish());
+    }
+
+    #[test]
+    fn detects_flags_and_pennants() {
+        // +10 % pole, then a narrow drift against it: bullish flag.
+        let figures = chart_patterns(&path(&[
+            100.0, 101.0, 102.0, 103.0, 104.0, 110.0, 109.5, 109.8, 109.2, 109.5,
+        ]));
+        one(&figures, ChartPattern::BullishFlag);
+        assert!(ChartPattern::BullishFlag.is_bullish());
+
+        // The mirror image: bearish flag.
+        let figures = chart_patterns(&path(&[
+            100.0, 99.0, 98.0, 97.0, 96.0, 90.0, 90.5, 90.2, 90.8, 90.5,
+        ]));
+        one(&figures, ChartPattern::BearishFlag);
+        assert!(ChartPattern::BearishFlag.is_bearish());
+
+        // A converging consolidation after the pole: pennant, not flag.
+        let figures = chart_patterns(&path(&[
+            100.0, 101.0, 102.0, 103.0, 104.0, 110.0, 109.0, 109.8, 109.1, 109.5,
+        ]));
+        one(&figures, ChartPattern::BullishPennant);
+        assert!(ChartPattern::BullishPennant.is_bullish());
+    }
+
+    #[test]
+    fn a_smooth_trend_is_not_a_consolidation() {
+        // A steady 1 %/candle climb keeps moving: no flag, no pennant.
+        let trend: Vec<f64> = (0..20).map(|i| 100.0 * (1.0 + 0.01 * i as f64)).collect();
+        let figures = chart_patterns(&path(&trend));
+        assert!(
+            figures.iter().all(|f| !matches!(
+                f.kind,
+                ChartPattern::BullishFlag | ChartPattern::BullishPennant
+            )),
+            "{figures:?}"
+        );
+    }
+
+    #[test]
+    fn detects_a_cup_and_handle() {
+        // 12-candle slide to 94, 12-candle recovery to 99.6, shallow handle.
+        let mut closes: Vec<f64> = (0..=12).map(|i| 100.0 - 0.5 * i as f64).collect();
+        closes.extend((1..=12).map(|i| 94.0 + 0.466_7 * i as f64));
+        closes.push(98.4); // the handle
+        let figures = chart_patterns(&path(&closes));
+        let cup = one(&figures, ChartPattern::CupAndHandle);
+        assert_eq!(cup.start, 0);
+        assert_eq!(cup.end, 25, "the handle ends the pattern");
+        assert_eq!(cup.points[1], (12, 94.0), "the cup's bottom");
+        assert!(ChartPattern::CupAndHandle.is_bullish());
+    }
+
+    #[test]
+    fn chart_patterns_are_sorted_by_start() {
+        let figures =
+            chart_patterns_with_lookback(&path(&[15.0, 20.0, 16.0, 20.1, 15.0, 16.5, 17.0]), 1);
+        assert!(
+            figures.windows(2).all(|w| w[0].start <= w[1].start),
+            "{figures:?}"
+        );
     }
 
     #[test]
