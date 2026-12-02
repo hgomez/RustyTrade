@@ -155,6 +155,36 @@ distro's package manager (`apt install ./rustytrade_*.deb`, `dnf install
 ./rustytrade-*.rpm` or `zypper install ./rustytrade-*.rpm`); the packages depend on
 the Wayland/X11 runtime libraries they need. See [BUILD.md](BUILD.md) for details.
 
+## Docker
+
+Multi-arch container images (linux/amd64 + linux/arm64) are published on GHCR from
+a `debian:13-slim` base:
+
+```sh
+docker run --rm ghcr.io/hgomez/rustytrade:latest   # latest release
+# tags: X.Y.Z (per release), latest, edge (main branch)
+```
+
+The image runs the GUI app, so it needs a display: pass through your Wayland/X11
+socket and a GPU device, e.g. on a Wayland host
+
+```sh
+docker run --rm \
+  -e XDG_RUNTIME_DIR=/runtime -e WAYLAND_DISPLAY=$WAYLAND_DISPLAY \
+  -v $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY:/runtime/$WAYLAND_DISPLAY \
+  --device /dev/dri \
+  -v rustytrade-config:/config \
+  ghcr.io/hgomez/rustytrade:latest
+```
+
+Configuration and state are read from `$XDG_CONFIG_HOME/rustytrade/`
+(`/config` inside the image) — mount a volume there to persist the watchlist
+across container restarts. Note that the image ships the release binary, which
+does not include Rune's headless tooling: `--snap` runs are a debug-build
+feature (see [Headless verification](#headless-verification)). The image is
+built and published by [`.github/workflows/docker.yml`](.github/workflows/docker.yml)
+(see [BUILD.md](BUILD.md) for building it locally).
+
 ## Build and release
 
 See [BUILD.md](BUILD.md) for build prerequisites, the release checklist and the

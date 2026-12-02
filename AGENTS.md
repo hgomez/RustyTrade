@@ -90,6 +90,11 @@ cargo run -- --snap target/rustytrade.png --tree   # headless render + element d
   RSI, MACD, Bollinger, Ichimoku with crossover detection, Fibonacci retracements and
   relative volumes (D-020/D-021/D-022/D-023), with unit tests.
 - `src/time.rs` — UTC date helpers with round-trip tests.
+- `Dockerfile`, `.dockerignore` — the two-stage container build on a digest-pinned
+  `debian:13-slim` (D-025); rustup-init checksums stay in sync with the release
+  workflow's `build-linux` job.
+- `.github/workflows/docker.yml` — multi-arch (amd64/arm64) image build and GHCR
+  publish (`edge` from `main`, `X.Y.Z`+`latest` from `vX.Y.Z` tags).
 - `docs/DECISIONS.md` — architecture decision records.
 
 ## Git
