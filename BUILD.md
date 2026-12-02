@@ -25,7 +25,7 @@ cargo run              # build and run the watchlist
 Headless verification (no display needed):
 
 ```sh
-cargo run -- --snap target/rustytrade.png --tree
+cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree
 ```
 
 ## Docker
@@ -71,7 +71,7 @@ Run the full verification before tagging:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo run -- --snap target/rustytrade.png --tree
+cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree
 ```
 
 ## Release process

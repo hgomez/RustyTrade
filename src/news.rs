@@ -20,6 +20,7 @@ use rune_kit::{Button, Kit};
 
 use crate::persist;
 use crate::provider::{self, NewsItem};
+use crate::theme;
 use crate::time;
 
 /// How often the headline list refreshes itself.
@@ -252,7 +253,7 @@ fn app_for(symbol: &str, persist_state: bool) -> App<NewsState> {
         poll: Some(news_poll),
         ..AppSpec::new(title, (520.0, 640.0), || unreachable!(), window_view)
     };
-    let mut app = App::new(spec);
+    let mut app = theme::decorate(App::new(spec));
     if persist_state {
         app = app
             .on_placement(news_placement)
@@ -310,7 +311,7 @@ fn status_line(s: &NewsState) -> String {
 
 /// The news window's whole view.
 pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
-    let k = Kit::neutral(cx.system_dark());
+    let k = Kit::neutral(theme::dark(cx.system_dark()));
     let [top, right, bottom, left] = cx.safe_area();
 
     let title = text(format!("News — {}", s.symbol))
@@ -338,7 +339,7 @@ pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
         .w_full()
         .h_full()
         .gap(10.0)
-        .fill(k.c.page)
+        .fill(theme::page_fill(&k))
         .child(header);
 
     // One keyed child swaps between the headline list and the reading view: Rune's tree
@@ -396,7 +397,7 @@ pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
     col()
         .w_full()
         .h_full()
-        .fill(k.c.page) // root fill: Rune's window clear color comes from here
+        .fill(theme::page_fill(&k)) // root fill: Rune's window clear color comes from here
         .pt(16.0 + top)
         .pr(16.0 + right)
         .pb(16.0 + bottom)
