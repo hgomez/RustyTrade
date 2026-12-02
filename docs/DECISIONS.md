@@ -653,3 +653,36 @@ unit-tested functions; `chart.rs` only maps results onto the view box.
   the event footer as *Golden cross* / *Death cross*.
 - **RSI edge cases:** `loss == 0` reads 100 (overbought), a perfectly flat
   series 50; both are unit-tested along Wilder's smoothing by hand.
+
+## D-023 — Chart volume histogram and Fibonacci retracements
+
+**Decision:** two more chart analyses behind the existing per-analysis
+toggles (D-020): a volume histogram at the bottom of the price plot and a
+Fibonacci retracement grid over the series' dominant swing. The computation
+stays in `src/analysis.rs` (pure, unit-tested); `chart.rs` only maps the
+results onto the view box.
+
+- **Volume as data:** `Candle` grows a `volume: f64` field, parsed from the
+  chart endpoint's `indicators.quote[0].volume` series; a missing or null
+  sample reads `0.0` (indices and currencies carry no volume, and a
+  volume-less series simply draws no bars and no readout). Volumes are not
+  price-scaled, so the histogram is drawn in the bottom 20 % of the price
+  plot's view box instead of a separate pane — it shares the x alignment
+  exactly, and reserving an oscillator pane for it would cost vertical space
+  for a signal that only needs to be compared, not read precisely.
+- **Histogram drawing:** one bar per candle (60 % of the x step, minimum
+  1 pt), green on an up close, red on a down close, scaled to the series'
+  maximum, drawn under the close line at 35 % alpha.
+- **Fibonacci retracements:** the dominant swing is the span between the
+  absolute lowest low and highest high of the fetched series, time-ordered
+  (`up` when the high came after the low). The 38.2 % / 50 % / 61.8 % levels
+  (`FIB_RATIOS`) are measured back from the swing's end extreme; they are
+  drawn as full-width horizontal lines in the channel hue (the 50 % line
+  slightly stronger). The grid rides the *widens scale* set, since the
+  anchors are wick extremes.
+- **Readouts:** with the histogram on, the indicator strip shows the latest
+  candle's volume relative to the series' mean (`Vol ×2.3`) — the
+  credibility signal for breakouts; with the grid on it shows the three
+  level prices (`Fib 38.2 % … · 50 % … · 61.8 % …`).
+- **Menu placement:** *Volume histogram* and *Fibonacci retracements* join
+  the *Price action* group of the Analysis menu, as plain checkbox items.

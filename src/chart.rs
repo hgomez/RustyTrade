@@ -60,6 +60,10 @@ pub struct AnalysisToggles {
     pub bollinger: bool,
     /// Ichimoku Kinko Hyo (cloud drawn over the data range only).
     pub ichimoku: bool,
+    /// Volume histogram at the bottom of the plot (green up, red down).
+    pub volumes: bool,
+    /// Fibonacci retracement grid (38.2 %, 50 %, 61.8 %) over the dominant swing.
+    pub fibonacci: bool,
     /// RSI (14) oscillator pane.
     pub rsi: bool,
     /// MACD (12, 26, 9) oscillator pane.
@@ -76,13 +80,16 @@ impl AnalysisToggles {
             || self.moving_averages
             || self.bollinger
             || self.ichimoku
+            || self.volumes
+            || self.fibonacci
             || self.rsi
             || self.macd
     }
 
     /// Whether the plot's scale must widen to the wick extremes (levels,
-    /// channel rails, figure outlines and price overlays can sit outside the
-    /// close range; pattern markers and oscillator panes need no widening).
+    /// channel rails, figure outlines, Fibonacci anchors and price overlays
+    /// can sit outside the close range; pattern markers, the volume histogram
+    /// and oscillator panes need no widening).
     pub fn widens_scale(self) -> bool {
         self.levels
             || self.channel
@@ -90,6 +97,7 @@ impl AnalysisToggles {
             || self.moving_averages
             || self.bollinger
             || self.ichimoku
+            || self.fibonacci
     }
 }
 
@@ -107,6 +115,9 @@ const GRID_LINES: usize = 5;
 const AREA_BANDS: usize = 14;
 /// Height of an oscillator pane (RSI, MACD) below the price plot.
 const OSC_H: f32 = 96.0;
+/// Height of the volume histogram band at the bottom of the plot, as a
+/// fraction of the usable plot height.
+const VOL_FRACTION: f32 = 0.2;
 
 /// Labels of the range picker, in `RANGES` order plus the custom entry.
 pub const RANGE_LABELS: [&str; 8] = ["1D", "5D", "1M", "6M", "YTD", "1Y", "5Y", "Custom"];
@@ -646,6 +657,10 @@ struct AnalysisOverlay {
     crosses: Vec<(usize, analysis::MaCross)>,
     bollinger: Option<analysis::Bollinger>,
     ichimoku: Option<analysis::Ichimoku>,
+    /// Per-candle `(volume, up)` when the histogram is on; scaled to the
+    /// series' maximum.
+    volumes: Option<Vec<(f64, bool)>>,
+    fib: Option<analysis::FibRetracement>,
 }
 
 fn build_overlay(
@@ -723,6 +738,18 @@ fn build_overlay(
             .bollinger
             .then(|| analysis::bollinger(&closes, 20, 2.0)),
         ichimoku: toggles.ichimoku.then(|| analysis::ichimoku(candles)),
+        volumes: toggles.volumes.then(|| {
+            let max = candles.iter().map(|c| c.volume).fold(0.0_f64, f64::max);
+            let norm = max.max(1e-9);
+            candles
+                .iter()
+                .map(|c| (c.volume / norm, c.close >= c.open))
+                .collect()
+        }),
+        fib: toggles
+            .fibonacci
+            .then(|| analysis::fib_retracement(candles))
+            .flatten(),
     }
 }
 
@@ -828,6 +855,7 @@ fn chart_shape(
             );
         }
         shape = area_fill(shape, &points, line);
+        shape = draw_volumes(shape, overlay, overlay_colors, &points);
         shape = draw_overlay(shape, overlay, overlay_colors, &points, scale);
         shape = match smoothing {
             ChartLine::Smooth => {
@@ -860,6 +888,44 @@ fn chart_shape(
             .line([x - 2.5, y], [x + 2.5, y], 5.0, LineCap::Round, line);
     }
     shape.view_box(PLOT_W, PLOT_H)
+}
+
+/// Draws the volume histogram at the bottom of the plot (one bar per candle,
+/// green on an up close, red on a down close, scaled to the series' maximum).
+/// Under the price line, so the series stays readable.
+fn draw_volumes(
+    mut shape: Shape,
+    overlay: Option<&AnalysisOverlay>,
+    colors: OverlayColors,
+    points: &[[f32; 2]],
+) -> Shape {
+    let Some(Some(volumes)) = overlay.map(|o| &o.volumes) else {
+        return shape;
+    };
+    let n = volumes.len();
+    if n == 0 {
+        return shape;
+    }
+    let step = (PLOT_W - 2.0 * PLOT_PAD) / n.max(2) as f32;
+    let bar_w = (step * 0.6).max(1.0);
+    let bottom = PLOT_H - PLOT_PAD;
+    let band_h = (PLOT_H - 2.0 * PLOT_PAD) * VOL_FRACTION;
+    for (&(volume, up), &[x, _]) in volumes.iter().zip(points) {
+        if volume <= 0.0 {
+            continue;
+        }
+        let base = if up {
+            colors.support
+        } else {
+            colors.resistance
+        };
+        let h = (volume as f32 * band_h).max(1.0);
+        shape = shape.rect(
+            [x - bar_w / 2.0, bottom - h, bar_w, h],
+            Color { a: 0.35, ..base },
+        );
+    }
+    shape
 }
 
 /// Draws the price-action overlay: horizontal support/resistance lines, the
@@ -968,6 +1034,24 @@ fn draw_overlay(
                     Color { a: 0.4, ..base },
                 );
             }
+        }
+    }
+    // Fibonacci retracements: one line per ratio across the plot, over the
+    // dominant swing (between the absolute low and high), in the channel hue.
+    if let Some(fib) = &overlay.fib {
+        for (ratio, level) in fib.levels() {
+            let y = to_y(level);
+            let alpha = if ratio == 0.5 { 0.6 } else { 0.45 };
+            shape = shape.line(
+                [PLOT_PAD, y],
+                [PLOT_W - PLOT_PAD, y],
+                1.0,
+                LineCap::Butt,
+                Color {
+                    a: alpha,
+                    ..colors.channel
+                },
+            );
         }
     }
     // Price overlays: moving averages with their crosses, Bollinger bands
@@ -1470,6 +1554,22 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         {
             readouts.push(format!("Tenkan {:.2} \u{b7} Kijun {:.2}", t, k));
         }
+        if let Some(fib) = &overlay.fib {
+            let levels = fib
+                .levels()
+                .map(|(ratio, price)| format!("{:.1} % {:.2}", ratio * 100.0, price))
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ");
+            readouts.push(format!("Fib {}", levels));
+        }
+    }
+    if plotted && s.analysis.volumes {
+        let relative = analysis::relative_volumes(&s.candles);
+        if let Some(last) = relative.last()
+            && *last > 0.0
+        {
+            readouts.push(format!("Vol \u{d7}{:.1}", last));
+        }
     }
     if plotted && s.analysis.rsi {
         let value = analysis::rsi(&s.candles.iter().map(|c| c.close).collect::<Vec<_>>(), 14)
@@ -1828,6 +1928,12 @@ fn analysis_menu(s: &ChartState, k: &Kit, layer: &mut Vec<El>) -> El {
         .item(check("Chart patterns", s.analysis.chart_patterns, |a| {
             a.chart_patterns = !a.chart_patterns
         }))
+        .item(check("Fibonacci retracements", s.analysis.fibonacci, |a| {
+            a.fibonacci = !a.fibonacci
+        }))
+        .item(check("Volume histogram", s.analysis.volumes, |a| {
+            a.volumes = !a.volumes
+        }))
         .separator()
         .group_label("Price indicators")
         .item(check("Moving averages", s.analysis.moving_averages, |a| {
@@ -1918,6 +2024,7 @@ mod tests {
             high: close,
             low: close,
             close,
+            volume: 0.0,
         }
     }
 
@@ -1929,6 +2036,7 @@ mod tests {
             high,
             low,
             close,
+            volume: 0.0,
         }
     }
 
@@ -2281,6 +2389,8 @@ mod tests {
             "Trend channel",
             "Candlestick patterns",
             "Chart patterns",
+            "Fibonacci retracements",
+            "Volume histogram",
             "Moving averages",
             "Bollinger bands",
             "Ichimoku cloud",
@@ -2320,6 +2430,147 @@ mod tests {
             texts.iter().any(|t| t.contains("Bullish engulfing")),
             "patterns listed after toggling: {texts:?}"
         );
+    }
+
+    #[test]
+    fn volume_and_fibonacci_toggles_produce_their_overlay_data() {
+        // An upswing with volume: the histogram carries one normalized entry
+        // per candle and the Fibonacci grid is the dominant swing's.
+        let mut candles = piecewise(&[(0, 90.0), (10, 110.0), (14, 104.0)]);
+        for (i, candle) in candles.iter_mut().enumerate() {
+            candle.volume = 1_000.0 * (i as f64 + 1.0);
+        }
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                volumes: true,
+                fibonacci: true,
+                ..AnalysisToggles::default()
+            },
+            colors(),
+        );
+        let volumes = overlay.volumes.expect("histogram data");
+        assert_eq!(volumes.len(), candles.len());
+        assert_eq!(volumes.last().map(|v| v.0), Some(1.0), "scaled to the max");
+        let fib = overlay.fib.expect("fib grid");
+        assert_eq!(fib.low, (0, 89.6));
+        assert_eq!(fib.high, (10, 110.4));
+        assert!(fib.up);
+
+        // Toggled off: nothing computed.
+        let overlay = build_overlay(&candles, AnalysisToggles::default(), colors());
+        assert!(overlay.volumes.is_none() && overlay.fib.is_none());
+
+        // A volume-less series (indices) yields an all-zero histogram.
+        let flat: Vec<provider::Candle> = candles
+            .iter()
+            .map(|c| provider::Candle {
+                volume: 0.0,
+                ..c.clone()
+            })
+            .collect();
+        let overlay = build_overlay(
+            &flat,
+            AnalysisToggles {
+                volumes: true,
+                ..AnalysisToggles::default()
+            },
+            colors(),
+        );
+        assert!(overlay.volumes.unwrap().iter().all(|(v, _)| *v == 0.0));
+    }
+
+    #[test]
+    fn the_volume_histogram_draws_at_the_bottom_of_the_plot() {
+        use rune::shape::Op;
+        let mut candles = vec![
+            oc(0, 100.0, 100.2, 99.8, 100.2), // up
+            oc(1, 100.0, 100.2, 99.8, 99.9),  // down
+            oc(2, 100.0, 100.2, 99.8, 100.0), // flat: reads up
+        ];
+        for (i, candle) in candles.iter_mut().enumerate() {
+            candle.volume = 1_000.0 * (i as f64 + 1.0);
+        }
+        let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                volumes: true,
+                ..AnalysisToggles::default()
+            },
+            colors(),
+        );
+        let shape = chart_shape(
+            &closes,
+            Color::WHITE,
+            Color::WHITE,
+            None,
+            ChartLine::Straight,
+            None,
+            Some(&overlay),
+            colors(),
+            bounds(&closes),
+        );
+        let rects: Vec<([f32; 4], f32)> = shape
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Rect { rect, color, .. } => Some((*rect, color.a)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 3, "one bar per candle: {rects:?}");
+        let bottom = PLOT_H - PLOT_PAD;
+        let band_h = (PLOT_H - 2.0 * PLOT_PAD) * VOL_FRACTION;
+        for (i, (rect, _)) in rects.iter().enumerate() {
+            let expected_h = ((i as f64 + 1.0) / 3.0 * band_h as f64) as f32;
+            assert!((rect[3] - expected_h.max(1.0)).abs() < 0.5, "{rect:?}");
+            assert!(
+                (rect[1] + rect[3] - bottom).abs() < 0.5,
+                "sits on the floor"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fibonacci_lines_draw_across_the_plot() {
+        use rune::shape::Op;
+        let candles = piecewise(&[(0, 90.0), (10, 110.0), (14, 104.0)]);
+        let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                fibonacci: true,
+                ..AnalysisToggles::default()
+            },
+            colors(),
+        );
+        let shape = chart_shape(
+            &closes,
+            Color::WHITE,
+            Color::WHITE,
+            None,
+            ChartLine::Straight,
+            None,
+            Some(&overlay),
+            colors(),
+            plot_scale(&closes, &candles),
+        );
+        let strokes: Vec<([f32; 2], [f32; 2])> = shape
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Stroke { points, .. } if points.len() == 2 => Some((points[0], points[1])),
+                _ => None,
+            })
+            .collect();
+        // Three retracement lines (spanning the whole plot) beyond the plain
+        // shape's gridlines and close line.
+        let spanning: Vec<&([f32; 2], [f32; 2])> = strokes
+            .iter()
+            .filter(|(a, b)| a[0] == PLOT_PAD && b[0] == PLOT_W - PLOT_PAD)
+            .collect();
+        assert_eq!(spanning.len(), analysis::FIB_RATIOS.len() + GRID_LINES);
     }
 
     #[test]
@@ -2492,6 +2743,7 @@ mod tests {
                 high: close + 0.4,
                 low: close - 0.4,
                 close,
+                volume: 0.0,
             })
             .collect()
     }

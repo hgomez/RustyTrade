@@ -87,8 +87,8 @@ cargo run -- --snap target/rustytrade.png --tree   # headless render + element d
 - `src/analysis.rs` — pure price-action, chart-pattern and indicator analysis over a
   candle series: swing pivots, support/resistance level clustering, linear-regression
   channel, candlestick patterns, reversal/continuation chart figures, and SMA/EMA,
-  RSI, MACD, Bollinger, Ichimoku with crossover detection (D-020/D-021/D-022), with
-  unit tests.
+  RSI, MACD, Bollinger, Ichimoku with crossover detection, Fibonacci retracements and
+  relative volumes (D-020/D-021/D-022/D-023), with unit tests.
 - `src/time.rs` — UTC date helpers with round-trip tests.
 - `docs/DECISIONS.md` — architecture decision records.
 
