@@ -84,10 +84,11 @@ cargo run -- --snap target/rustytrade.png --tree   # headless render + element d
   symbol (`--chart SYMBOL` runs it standalone), with the independently toggleable
   price-action overlays (supports/resistances, trend channel, candlestick patterns,
   D-020).
-- `src/analysis.rs` — pure price-action and chart-pattern analysis over a candle
-  series: swing pivots, support/resistance level clustering, linear-regression channel,
-  candlestick pattern detection, and reversal/continuation chart figures (D-020/D-021),
-  with unit tests.
+- `src/analysis.rs` — pure price-action, chart-pattern and indicator analysis over a
+  candle series: swing pivots, support/resistance level clustering, linear-regression
+  channel, candlestick patterns, reversal/continuation chart figures, and SMA/EMA,
+  RSI, MACD, Bollinger, Ichimoku with crossover detection (D-020/D-021/D-022), with
+  unit tests.
 - `src/time.rs` — UTC date helpers with round-trip tests.
 - `docs/DECISIONS.md` — architecture decision records.
 

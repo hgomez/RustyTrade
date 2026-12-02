@@ -54,19 +54,42 @@ pub struct AnalysisToggles {
     pub patterns: bool,
     /// Chart-pattern figures (double tops, triangles, flags, ...).
     pub chart_patterns: bool,
+    /// Moving averages: SMA 20/50/200, EMA 12/26, golden/death crosses.
+    pub moving_averages: bool,
+    /// Bollinger bands (20, ±2 deviations).
+    pub bollinger: bool,
+    /// Ichimoku Kinko Hyo (cloud drawn over the data range only).
+    pub ichimoku: bool,
+    /// RSI (14) oscillator pane.
+    pub rsi: bool,
+    /// MACD (12, 26, 9) oscillator pane.
+    pub macd: bool,
 }
 
 impl AnalysisToggles {
     /// Whether any analysis is active (the overlay is built at all).
     pub fn any(self) -> bool {
-        self.levels || self.channel || self.patterns || self.chart_patterns
+        self.levels
+            || self.channel
+            || self.patterns
+            || self.chart_patterns
+            || self.moving_averages
+            || self.bollinger
+            || self.ichimoku
+            || self.rsi
+            || self.macd
     }
 
     /// Whether the plot's scale must widen to the wick extremes (levels,
-    /// channel rails and figure outlines can sit outside the close range;
-    /// pattern markers sit on closes and need no widening).
+    /// channel rails, figure outlines and price overlays can sit outside the
+    /// close range; pattern markers and oscillator panes need no widening).
     pub fn widens_scale(self) -> bool {
-        self.levels || self.channel || self.chart_patterns
+        self.levels
+            || self.channel
+            || self.chart_patterns
+            || self.moving_averages
+            || self.bollinger
+            || self.ichimoku
     }
 }
 
@@ -82,6 +105,8 @@ const PLOT_PAD: f32 = 12.0;
 const GRID_LINES: usize = 5;
 /// Horizontal slices of the gradient area fill under the curve.
 const AREA_BANDS: usize = 14;
+/// Height of an oscillator pane (RSI, MACD) below the price plot.
+const OSC_H: f32 = 96.0;
 
 /// Labels of the range picker, in `RANGES` order plus the custom entry.
 pub const RANGE_LABELS: [&str; 8] = ["1D", "5D", "1M", "6M", "YTD", "1Y", "5Y", "Custom"];
@@ -600,19 +625,77 @@ fn clip_band(polygon: &[[f32; 2]], y0: f32, y1: f32) -> Vec<[f32; 2]> {
     if banded.len() < 3 { Vec::new() } else { banded }
 }
 
+/// One drawn moving-average line: values plus its resolved style.
+struct MaOverlay {
+    label: &'static str,
+    values: Vec<Option<f64>>,
+    color: Color,
+    alpha: f32,
+}
+
 /// Analysis overlay for one chart: supports/resistances, the regression
-/// channel and the detected candlestick patterns, all computed from state in
+/// channel, detected patterns and figures, and the price overlays (moving
+/// averages, Bollinger bands, Ichimoku), all computed from state in
 /// `chart_body` and moved into the canvas memo.
 struct AnalysisOverlay {
     levels: Vec<analysis::Level>,
     channel: Option<analysis::Channel>,
     patterns: Vec<analysis::Pattern>,
     figures: Vec<analysis::FigureMatch>,
+    mas: Vec<MaOverlay>,
+    crosses: Vec<(usize, analysis::MaCross)>,
+    bollinger: Option<analysis::Bollinger>,
+    ichimoku: Option<analysis::Ichimoku>,
 }
 
-fn build_overlay(candles: &[provider::Candle], toggles: AnalysisToggles) -> AnalysisOverlay {
+fn build_overlay(
+    candles: &[provider::Candle],
+    toggles: AnalysisToggles,
+    colors: OverlayColors,
+) -> AnalysisOverlay {
     // Only the enabled analyses are computed; the draw paths render whatever
     // the overlay carries.
+    let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+    let mut mas = Vec::new();
+    let mut crosses = Vec::new();
+    if toggles.moving_averages {
+        let sma20 = analysis::sma(&closes, 20);
+        let sma50 = analysis::sma(&closes, 50);
+        let sma200 = analysis::sma(&closes, 200);
+        crosses = analysis::ma_crosses(&sma50, &sma200);
+        mas = vec![
+            MaOverlay {
+                label: "SMA 20",
+                values: sma20,
+                color: colors.ma_fast,
+                alpha: 0.55,
+            },
+            MaOverlay {
+                label: "SMA 50",
+                values: sma50,
+                color: colors.ma_mid,
+                alpha: 0.65,
+            },
+            MaOverlay {
+                label: "SMA 200",
+                values: sma200,
+                color: colors.ma_slow,
+                alpha: 0.75,
+            },
+            MaOverlay {
+                label: "EMA 12",
+                values: analysis::ema(&closes, 12),
+                color: colors.ma_fast,
+                alpha: 0.3,
+            },
+            MaOverlay {
+                label: "EMA 26",
+                values: analysis::ema(&closes, 26),
+                color: colors.ma_mid,
+                alpha: 0.3,
+            },
+        ];
+    }
     AnalysisOverlay {
         levels: if toggles.levels {
             analysis::levels(candles)
@@ -620,7 +703,7 @@ fn build_overlay(candles: &[provider::Candle], toggles: AnalysisToggles) -> Anal
             Vec::new()
         },
         channel: if toggles.channel {
-            analysis::channel(&candles.iter().map(|c| c.close).collect::<Vec<_>>())
+            analysis::channel(&closes)
         } else {
             None
         },
@@ -634,6 +717,12 @@ fn build_overlay(candles: &[provider::Candle], toggles: AnalysisToggles) -> Anal
         } else {
             Vec::new()
         },
+        mas,
+        crosses,
+        bollinger: toggles
+            .bollinger
+            .then(|| analysis::bollinger(&closes, 20, 2.0)),
+        ichimoku: toggles.ichimoku.then(|| analysis::ichimoku(candles)),
     }
 }
 
@@ -643,6 +732,13 @@ struct OverlayColors {
     support: Color,
     resistance: Color,
     channel: Color,
+    ma_fast: Color,
+    ma_mid: Color,
+    ma_slow: Color,
+    band: Color,
+    cloud: Color,
+    osc: Color,
+    osc_signal: Color,
 }
 
 /// The area under the curve as a vertical fade. `Shape` fills take flat colours
@@ -874,7 +970,228 @@ fn draw_overlay(
             }
         }
     }
+    // Price overlays: moving averages with their crosses, Bollinger bands
+    // (envelope fill + lines) and the Ichimoku lines with the cloud.
+    let step = (PLOT_W - 2.0 * PLOT_PAD) / points.len().max(2) as f32;
+    let to_x = |index: usize| PLOT_PAD + index as f32 * step;
+    for ma in &overlay.mas {
+        shape = stroke_option_series(
+            shape,
+            &ma.values,
+            &to_x,
+            &to_y,
+            1.25,
+            Color {
+                a: ma.alpha,
+                ..ma.color
+            },
+        );
+    }
+    for (index, cross) in &overlay.crosses {
+        if let Some(&[x, y]) = points.get(*index) {
+            let base = if cross.is_bullish() {
+                colors.support
+            } else {
+                colors.resistance
+            };
+            shape = shape.line(
+                [x - 4.0, y],
+                [x + 4.0, y],
+                8.0,
+                LineCap::Round,
+                Color { a: 0.85, ..base },
+            );
+        }
+    }
+    if let Some(bb) = &overlay.bollinger {
+        let band = Color {
+            a: 0.08,
+            ..colors.band
+        };
+        shape = fill_between(shape, &bb.upper, &bb.lower, &to_x, &to_y, band);
+        for series in [&bb.middle, &bb.upper, &bb.lower] {
+            shape = stroke_option_series(
+                shape,
+                series,
+                &to_x,
+                &to_y,
+                1.0,
+                Color {
+                    a: 0.5,
+                    ..colors.band
+                },
+            );
+        }
+    }
+    if let Some(ichi) = &overlay.ichimoku {
+        shape = fill_between(
+            shape,
+            &ichi.span_a,
+            &ichi.span_b,
+            &to_x,
+            &to_y,
+            Color {
+                a: 0.1,
+                ..colors.cloud
+            },
+        );
+        for (series, alpha) in [
+            (&ichi.tenkan, 0.7),
+            (&ichi.kijun, 0.7),
+            (&ichi.span_a, 0.45),
+            (&ichi.span_b, 0.45),
+            (&ichi.chikou, 0.35),
+        ] {
+            shape = stroke_option_series(
+                shape,
+                series,
+                &to_x,
+                &to_y,
+                1.0,
+                Color {
+                    a: alpha,
+                    ..colors.cloud
+                },
+            );
+        }
+    }
     shape
+}
+
+/// Strokes an indicator series (`None` values break the line).
+fn stroke_option_series(
+    shape: Shape,
+    values: &[Option<f64>],
+    to_x: &impl Fn(usize) -> f32,
+    to_y: &impl Fn(f64) -> f32,
+    width: f32,
+    color: Color,
+) -> Shape {
+    let mut shape = shape;
+    let mut previous: Option<[f32; 2]> = None;
+    for (i, value) in values.iter().enumerate() {
+        let Some(value) = value else {
+            previous = None;
+            continue;
+        };
+        let point = [to_x(i), to_y(*value)];
+        if let Some(start) = previous {
+            shape = shape.line(start, point, width, LineCap::Round, color);
+        }
+        previous = Some(point);
+    }
+    shape
+}
+
+/// Fills the area between two series where both are defined.
+fn fill_between(
+    shape: Shape,
+    upper: &[Option<f64>],
+    lower: &[Option<f64>],
+    to_x: &impl Fn(usize) -> f32,
+    to_y: &impl Fn(f64) -> f32,
+    color: Color,
+) -> Shape {
+    let mut polygon: Vec<[f32; 2]> = Vec::new();
+    for (i, (u, l)) in upper.iter().zip(lower).enumerate() {
+        if let (Some(u), Some(l)) = (u, l) {
+            polygon.push([to_x(i), to_y(*u)]);
+            polygon.push([to_x(i), to_y(*l)]);
+        }
+    }
+    // Interleave upper/lower pairs along the run, then close: collect the
+    // upper chain and the lower chain separately and stitch them.
+    if polygon.len() < 4 {
+        return shape;
+    }
+    let upper_chain: Vec<[f32; 2]> = polygon.chunks(2).map(|c| c[0]).collect();
+    let lower_chain: Vec<[f32; 2]> = polygon.chunks(2).map(|c| c[1]).collect();
+    let mut area = upper_chain;
+    area.extend(lower_chain.into_iter().rev());
+    shape.fill(area, color)
+}
+
+/// Shared x mapping for series plotted against `n` candles: candle `i` sits
+/// at the same x as the price chart's candle `i`.
+fn x_mapper(n: usize) -> impl Fn(usize) -> f32 {
+    move |i: usize| {
+        if n <= 1 {
+            PLOT_W / 2.0
+        } else {
+            PLOT_PAD + i as f32 * (PLOT_W - 2.0 * PLOT_PAD) / (n - 1) as f32
+        }
+    }
+}
+
+/// The RSI oscillator pane: 0-100 with 30/70 zone lines, the series in the
+/// middle and a faint midline.
+fn rsi_shape(values: &[Option<f64>], osc: Color, faint: Color) -> Shape {
+    let pad = 8.0;
+    let mut shape = Shape::new();
+    let to_y = |v: f64| pad + ((100.0 - v) / 100.0 * ((OSC_H - 2.0 * pad) as f64)) as f32;
+    for (level, alpha) in [(30.0, 0.35), (50.0, 0.15), (70.0, 0.35)] {
+        shape = shape.line(
+            [pad, to_y(level)],
+            [PLOT_W - pad, to_y(level)],
+            1.0,
+            LineCap::Butt,
+            Color { a: alpha, ..faint },
+        );
+    }
+    stroke_option_series(shape, values, &x_mapper(values.len()), &to_y, 1.25, osc)
+}
+
+/// The MACD oscillator pane: histogram around the zero line, MACD and signal
+/// lines on a symmetric scale.
+fn macd_shape(
+    data: &analysis::MacdSeries,
+    osc: Color,
+    osc_signal: Color,
+    support: Color,
+    resistance: Color,
+    faint: Color,
+) -> Shape {
+    let pad = 8.0;
+    let n = data.line.len();
+    let max_abs = data
+        .line
+        .iter()
+        .chain(&data.signal)
+        .filter_map(|v| v.map(f64::abs))
+        .fold(0.0_f64, f64::max)
+        .max(1e-9);
+    let to_y =
+        |v: f64| pad + ((1.0 - (v / max_abs + 1.0) / 2.0) * ((OSC_H - 2.0 * pad) as f64)) as f32;
+    let mut shape = Shape::new().line(
+        [pad, to_y(0.0)],
+        [PLOT_W - pad, to_y(0.0)],
+        1.0,
+        LineCap::Butt,
+        Color { a: 0.25, ..faint },
+    );
+    let step = if n > 1 {
+        (PLOT_W - 2.0 * PLOT_PAD) / (n - 1) as f32
+    } else {
+        0.0
+    };
+    let bar_w = (step * 0.6).max(1.0);
+    for (i, value) in data.histogram.iter().enumerate() {
+        let Some(value) = value else { continue };
+        let y = to_y(*value);
+        let zero = to_y(0.0);
+        let base = if *value >= 0.0 { support } else { resistance };
+        shape = shape.rect(
+            [
+                x_mapper(n)(i) - bar_w / 2.0,
+                y.min(zero),
+                bar_w,
+                (zero - y).abs().max(1.0),
+            ],
+            Color { a: 0.35, ..base },
+        );
+    }
+    shape = stroke_option_series(shape, &data.line, &x_mapper(n), &to_y, 1.25, osc);
+    stroke_option_series(shape, &data.signal, &x_mapper(n), &to_y, 1.0, osc_signal)
 }
 
 /// Strokes a figure outline: `points` are `(candle index, price)` pairs.
@@ -1043,7 +1360,20 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
     } else {
         bounds(&closes)
     };
-    let overlay = (s.analysis.any() && plotted).then(|| build_overlay(&s.candles, s.analysis));
+    let overlay_colors = OverlayColors {
+        support: k.c.success.fg,
+        resistance: k.c.danger.fg,
+        channel: k.c.info.fg,
+        ma_fast: k.c.warning.fg,
+        ma_mid: k.c.info.fg,
+        ma_slow: k.c.text_base,
+        band: k.c.info.fg,
+        cloud: k.c.info.fg,
+        osc: k.c.info.fg,
+        osc_signal: k.c.warning.fg,
+    };
+    let overlay = (s.analysis.any() && plotted)
+        .then(|| build_overlay(&s.candles, s.analysis, overlay_colors));
     // Footer texts are computed before the overlay moves into the canvas memo:
     // the latest candlestick patterns and chart-pattern figures, newest first,
     // with a tone (green bullish, red bearish, blue direction-neutral).
@@ -1092,9 +1422,78 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
                 figure.end,
             ));
         }
+        for (index, cross) in overlay.crosses.iter().rev().take(3) {
+            let Some(candle) = s.candles.get(*index) else {
+                continue;
+            };
+            footer.push((
+                format!(
+                    "{} \u{b7} {}",
+                    cross.label(),
+                    time::format_timestamp(candle.time, intraday)
+                ),
+                if cross.is_bullish() {
+                    FooterTone::Bullish
+                } else {
+                    FooterTone::Bearish
+                },
+                *index,
+            ));
+        }
     }
     footer.sort_by_key(|entry| std::cmp::Reverse(entry.2));
     footer.truncate(5);
+
+    // Indicator readouts (a second strip, only when an indicator is on): the
+    // latest value of every enabled price overlay and oscillator.
+    let mut readouts: Vec<String> = Vec::new();
+    if let Some(overlay) = overlay.as_ref() {
+        for ma in &overlay.mas {
+            if let Some(value) = ma.values.iter().filter_map(|v| *v).next_back() {
+                readouts.push(format!("{} {:.2}", ma.label, value));
+            }
+        }
+        if let Some(bb) = &overlay.bollinger
+            && let (Some(m), Some(u), Some(l)) = (
+                bb.middle.iter().filter_map(|v| *v).next_back(),
+                bb.upper.iter().filter_map(|v| *v).next_back(),
+                bb.lower.iter().filter_map(|v| *v).next_back(),
+            )
+        {
+            readouts.push(format!("BB {:.2} [{:.2} \u{2013} {:.2}]", m, l, u));
+        }
+        if let Some(ichi) = &overlay.ichimoku
+            && let (Some(t), Some(k)) = (
+                ichi.tenkan.iter().filter_map(|v| *v).next_back(),
+                ichi.kijun.iter().filter_map(|v| *v).next_back(),
+            )
+        {
+            readouts.push(format!("Tenkan {:.2} \u{b7} Kijun {:.2}", t, k));
+        }
+    }
+    if plotted && s.analysis.rsi {
+        let value = analysis::rsi(&s.candles.iter().map(|c| c.close).collect::<Vec<_>>(), 14)
+            .iter()
+            .filter_map(|v| *v)
+            .next_back();
+        if let Some(value) = value {
+            readouts.push(format!("RSI {:.1}", value));
+        }
+    }
+    if plotted && s.analysis.macd {
+        let macd = analysis::macd(
+            &s.candles.iter().map(|c| c.close).collect::<Vec<_>>(),
+            12,
+            26,
+            9,
+        );
+        if let (Some(line), Some(signal)) = (
+            macd.line.iter().filter_map(|v| *v).next_back(),
+            macd.signal.iter().filter_map(|v| *v).next_back(),
+        ) {
+            readouts.push(format!("MACD {line:.2} / {signal:.2}"));
+        }
+    }
     let legend = if plotted {
         axis_legend(&s.candles, scale)
     } else {
@@ -1177,6 +1576,7 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
             .unwrap_or_default(),
         s.candles.last().map(|c| c.time).unwrap_or(0),
     );
+    let osc_key = plot_key.clone();
     let shape_closes = closes.clone();
     let (shape_line, shape_hairline, shape_hover, shape_smoothing) =
         (line_color, hairline, hover, s.chart_line);
@@ -1187,11 +1587,6 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
             (d.current, d.anchor)
         }
     });
-    let overlay_colors = OverlayColors {
-        support: k.c.success.fg,
-        resistance: k.c.danger.fg,
-        channel: k.c.info.fg,
-    };
     let canvas_el = memo(
         format!("{plot_key}-{}", s.symbol),
         (
@@ -1265,7 +1660,51 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         },
     );
 
-    let plot_col = col().grow(1.0).min_h(0.0).child(canvas_el).child(x_strip);
+    // Oscillator panes (RSI, MACD), each its own canvas below the price
+    // plot, sharing its x alignment. Data is computed per rebuild (the
+    // series are short) and moved into per-pane memos.
+    let mut osc_canvases: Vec<El> = Vec::new();
+    if plotted {
+        let closes_osc: Vec<f64> = s.candles.iter().map(|c| c.close).collect();
+        if s.analysis.rsi {
+            let values = analysis::rsi(&closes_osc, 14);
+            let (shape_osc, shape_faint) = (overlay_colors.osc, hairline);
+            let key = format!("chart-osc-rsi-{}-{}", osc_key, s.symbol);
+            osc_canvases.push(memo(key.clone(), (key, s.candles.len()), move || {
+                canvas(rsi_shape(&values, shape_osc, shape_faint))
+                    .w_full()
+                    .h(OSC_H)
+            }));
+        }
+        if s.analysis.macd {
+            let data = analysis::macd(&closes_osc, 12, 26, 9);
+            let (shape_osc, shape_signal, shape_support, shape_resistance, shape_faint) = (
+                overlay_colors.osc,
+                overlay_colors.osc_signal,
+                overlay_colors.support,
+                overlay_colors.resistance,
+                hairline,
+            );
+            let key = format!("chart-osc-macd-{}-{}", osc_key, s.symbol);
+            osc_canvases.push(memo(key.clone(), (key, s.candles.len()), move || {
+                canvas(macd_shape(
+                    &data,
+                    shape_osc,
+                    shape_signal,
+                    shape_support,
+                    shape_resistance,
+                    shape_faint,
+                ))
+                .w_full()
+                .h(OSC_H)
+            }));
+        }
+    }
+    let mut plot_col = col().grow(1.0).min_h(0.0).child(canvas_el);
+    for osc in osc_canvases {
+        plot_col = plot_col.child(osc);
+    }
+    let plot_col = plot_col.child(x_strip);
     let plot = row()
         .key("plot-row")
         .w_full()
@@ -1376,6 +1815,7 @@ fn analysis_menu(s: &ChartState, k: &Kit, layer: &mut Vec<El>) -> El {
         .placement(Placement::BottomStart)
         .open(open)
         .on_close(|s: &mut ChartState| s.analysis_menu_open = false)
+        .group_label("Price action")
         .item(check("Support / Resistance", s.analysis.levels, |a| {
             a.levels = !a.levels
         }))
@@ -1387,6 +1827,23 @@ fn analysis_menu(s: &ChartState, k: &Kit, layer: &mut Vec<El>) -> El {
         }))
         .item(check("Chart patterns", s.analysis.chart_patterns, |a| {
             a.chart_patterns = !a.chart_patterns
+        }))
+        .separator()
+        .group_label("Price indicators")
+        .item(check("Moving averages", s.analysis.moving_averages, |a| {
+            a.moving_averages = !a.moving_averages
+        }))
+        .item(check("Bollinger bands", s.analysis.bollinger, |a| {
+            a.bollinger = !a.bollinger
+        }))
+        .item(check("Ichimoku cloud", s.analysis.ichimoku, |a| {
+            a.ichimoku = !a.ichimoku
+        }))
+        .separator()
+        .group_label("Oscillators")
+        .item(check("RSI (14)", s.analysis.rsi, |a| a.rsi = !a.rsi))
+        .item(check("MACD (12, 26, 9)", s.analysis.macd, |a| {
+            a.macd = !a.macd
         }))
         .build(k, layer)
 }
@@ -1480,6 +1937,13 @@ mod tests {
             support: Color::WHITE,
             resistance: Color::WHITE,
             channel: Color::WHITE,
+            ma_fast: Color::WHITE,
+            ma_mid: Color::WHITE,
+            ma_slow: Color::WHITE,
+            band: Color::WHITE,
+            cloud: Color::WHITE,
+            osc: Color::WHITE,
+            osc_signal: Color::WHITE,
         }
     }
 
@@ -1743,7 +2207,9 @@ mod tests {
                 channel: true,
                 patterns: true,
                 chart_patterns: true,
+                ..AnalysisToggles::default()
             },
+            colors(),
         );
         assert_eq!(overlay.patterns.len(), 2, "{:?}", overlay.patterns);
         let line_ops = |overlay: Option<&AnalysisOverlay>| {
@@ -1815,6 +2281,11 @@ mod tests {
             "Trend channel",
             "Candlestick patterns",
             "Chart patterns",
+            "Moving averages",
+            "Bollinger bands",
+            "Ichimoku cloud",
+            "RSI (14)",
+            "MACD (12, 26, 9)",
         ] {
             assert!(
                 texts.iter().any(|t| t == label),
@@ -1866,6 +2337,7 @@ mod tests {
                 patterns: true,
                 ..AnalysisToggles::default()
             },
+            colors(),
         );
         assert_eq!(overlay.patterns.len(), 2);
         assert_eq!(overlay.channel, None);
@@ -1878,6 +2350,7 @@ mod tests {
                 channel: true,
                 ..AnalysisToggles::default()
             },
+            colors(),
         );
         assert!(overlay.channel.is_some());
         assert!(overlay.patterns.is_empty());
@@ -1898,6 +2371,7 @@ mod tests {
                 chart_patterns: true,
                 ..AnalysisToggles::default()
             },
+            colors(),
         );
         assert!(overlay.levels.is_empty());
         assert!(overlay.channel.is_none());
@@ -1910,6 +2384,89 @@ mod tests {
             "figures: {:?}",
             overlay.figures
         );
+
+        // Price overlays: five moving averages with their cross detection,
+        // Bollinger bands and Ichimoku when toggled.
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                moving_averages: true,
+                ..AnalysisToggles::default()
+            },
+            colors(),
+        );
+        assert_eq!(overlay.mas.len(), 5, "SMA 20/50/200 + EMA 12/26");
+        assert!(overlay.bollinger.is_none() && overlay.ichimoku.is_none());
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                bollinger: true,
+                ichimoku: true,
+                ..AnalysisToggles::default()
+            },
+            colors(),
+        );
+        assert!(overlay.mas.is_empty());
+        assert!(overlay.bollinger.is_some() && overlay.ichimoku.is_some());
+    }
+
+    #[test]
+    fn oscillator_toggles_produce_their_data() {
+        // The double-top fixture has 25 candles: RSI is defined from index 14,
+        // MACD's slow EMA needs 26 candles (so its line stays undefined here).
+        let candles = piecewise(&[
+            (0, 19.5),
+            (5, 20.0),
+            (10, 16.0),
+            (15, 20.2),
+            (20, 14.0),
+            (24, 14.5),
+        ]);
+        let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+        let rsi = analysis::rsi(&closes, 14);
+        assert_eq!(rsi[..14], vec![None; 14]);
+        assert!(rsi[24].is_some(), "warm-up complete at the end");
+        let macd = analysis::macd(&closes, 12, 26, 9);
+        assert!(macd.line.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn the_rsi_toggle_mounts_an_oscillator_pane() {
+        let mut rt = Runtime::new(
+            ChartState::new(None),
+            window_view,
+            (960.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(|s, _| {
+            s.symbol = "AAPL".into();
+            s.status = ChartStatus::Ready;
+            s.candles = (0..30)
+                .map(|i| candle(86_400 * i as i64, 100.0 + i as f64))
+                .collect();
+        });
+        rt.frame(0.0);
+        let canvases = |rt: &Runtime<ChartState>| {
+            rt.elements()
+                .iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("chart-osc-"))
+                })
+                .count()
+        };
+        assert_eq!(canvases(&rt), 0, "no oscillator by default");
+
+        rt.update(|s, _| s.analysis.rsi = true);
+        rt.frame(0.0);
+        assert_eq!(canvases(&rt), 1, "one pane for the RSI");
+        rt.update(|s, _| s.analysis.macd = true);
+        rt.frame(0.0);
+        assert_eq!(canvases(&rt), 2, "RSI and MACD stack");
+        rt.update(|s, _| s.analysis.rsi = false);
+        rt.frame(0.0);
+        assert_eq!(canvases(&rt), 1, "toggling off removes the pane");
     }
 
     /// Builds candles from a piecewise-linear close path `(index, close)`. The
