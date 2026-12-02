@@ -140,11 +140,14 @@ jobs:
             build-essential curl ca-certificates libxkbcommon-dev libwayland-dev rpm
 
       - name: Setup Rust toolchain
+        # `shell: bash`: inside a container the default step shell is sh,
+        # which cannot run this step's `${triple^^}` (bad substitution).
         # Same pinned toolchain as ci.yml. rustup is not preinstalled inside
         # the container; rustup-init is downloaded and verified against a
         # pinned SHA-256 (plumber ISSUE-411: never pipe a remote script to a
         # shell). Bump the checksums deliberately — they are the current
         # release of https://static.rust-lang.org/rustup/dist/<triple>/rustup-init.
+        shell: bash
         env:
           RUSTUP_INIT_SHA256_X86_64_UNKNOWN_LINUX_GNU: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
           RUSTUP_INIT_SHA256_AARCH64_UNKNOWN_LINUX_GNU: 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
