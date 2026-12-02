@@ -832,6 +832,262 @@ fn slope_of(points: &[(f64, f64)]) -> f64 {
     if var == 0.0 { 0.0 } else { cov / var }
 }
 
+// --- Mathematical indicators ---------------------------------------------------
+
+/// MACD: the fast/slow EMA difference, its signal line (EMA of the MACD) and
+/// the histogram (MACD - signal).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacdSeries {
+    pub line: Vec<Option<f64>>,
+    pub signal: Vec<Option<f64>>,
+    pub histogram: Vec<Option<f64>>,
+}
+
+/// Bollinger bands: middle SMA, upper and lower envelopes at `deviations`
+/// standard deviations (population, as charting packages draw them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bollinger {
+    pub middle: Vec<Option<f64>>,
+    pub upper: Vec<Option<f64>>,
+    pub lower: Vec<Option<f64>>,
+}
+
+/// Ichimoku Kinko Hyo. The Senkou spans are stored at the index where they
+/// are *drawn* (computed from `ICHIMOKU_KIJUN` candles earlier — the cloud's
+/// future projection is not rendered); Chikou is the close shifted back by
+/// the same displacement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ichimoku {
+    pub tenkan: Vec<Option<f64>>,
+    pub kijun: Vec<Option<f64>>,
+    pub span_a: Vec<Option<f64>>,
+    pub span_b: Vec<Option<f64>>,
+    pub chikou: Vec<Option<f64>>,
+}
+
+/// Ichimoku periods: conversion, base and leading-span lookbacks.
+pub const ICHIMOKU_TENKAN: usize = 9;
+pub const ICHIMOKU_KIJUN: usize = 26;
+pub const ICHIMOKU_SENKOU: usize = 52;
+
+/// Simple moving average over `period` samples.
+pub fn sma(values: &[f64], period: usize) -> Vec<Option<f64>> {
+    if period == 0 {
+        return vec![None; values.len()];
+    }
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            (i + 1 >= period)
+                .then(|| values[i + 1 - period..=i].iter().sum::<f64>() / period as f64)
+        })
+        .collect()
+}
+
+/// Exponential moving average with the standard smoothing `2 / (period + 1)`,
+/// seeded with the SMA of the first `period` samples.
+pub fn ema(values: &[f64], period: usize) -> Vec<Option<f64>> {
+    let mut out = vec![None; values.len()];
+    if period == 0 || values.len() < period {
+        return out;
+    }
+    let alpha = 2.0 / (period as f64 + 1.0);
+    let mut prev = values[..period].iter().sum::<f64>() / period as f64;
+    out[period - 1] = Some(prev);
+    for (i, &v) in values.iter().enumerate().skip(period) {
+        prev = alpha * v + (1.0 - alpha) * prev;
+        out[i] = Some(prev);
+    }
+    out
+}
+
+fn rsi_from(gain: f64, loss: f64) -> f64 {
+    if loss == 0.0 {
+        return if gain == 0.0 { 50.0 } else { 100.0 };
+    }
+    100.0 - 100.0 / (1.0 + gain / loss)
+}
+
+/// Wilder's RSI; `None` until `period` changes exist. A perfectly flat series
+/// reads 50, a one-way rally 100 and a one-way slide 0.
+pub fn rsi(closes: &[f64], period: usize) -> Vec<Option<f64>> {
+    let n = closes.len();
+    let mut out = vec![None; n];
+    if period == 0 || n <= period {
+        return out;
+    }
+    let mut gain = 0.0;
+    let mut loss = 0.0;
+    for pair in closes[..=period].windows(2) {
+        let change = pair[1] - pair[0];
+        if change >= 0.0 {
+            gain += change;
+        } else {
+            loss -= change;
+        }
+    }
+    gain /= period as f64;
+    loss /= period as f64;
+    out[period] = Some(rsi_from(gain, loss));
+    for i in period + 1..n {
+        let change = closes[i] - closes[i - 1];
+        gain = (gain * (period as f64 - 1.0) + change.max(0.0)) / period as f64;
+        loss = (loss * (period as f64 - 1.0) + (-change).max(0.0)) / period as f64;
+        out[i] = Some(rsi_from(gain, loss));
+    }
+    out
+}
+
+/// MACD line (fast EMA - slow EMA), signal line (EMA of the MACD over its
+/// defined values) and histogram. `None` until both EMAs are seeded.
+pub fn macd(closes: &[f64], fast: usize, slow: usize, signal: usize) -> MacdSeries {
+    let n = closes.len();
+    let fast_ema = ema(closes, fast);
+    let slow_ema = ema(closes, slow);
+    let line: Vec<Option<f64>> = (0..n)
+        .map(|i| match (fast_ema[i], slow_ema[i]) {
+            (Some(f), Some(s)) => Some(f - s),
+            _ => None,
+        })
+        .collect();
+    // The signal EMA runs over the MACD's defined values only, then maps back
+    // onto the candle indices.
+    let defined: Vec<f64> = line.iter().filter_map(|v| *v).collect();
+    let signal_values = ema(&defined, signal);
+    let mut signal = vec![None; n];
+    let mut k = 0;
+    for (i, value) in line.iter().enumerate() {
+        if value.is_some() {
+            signal[i] = signal_values[k];
+            k += 1;
+        }
+    }
+    let histogram = line
+        .iter()
+        .zip(&signal)
+        .map(|(m, s)| match (m, s) {
+            (Some(m), Some(s)) => Some(m - s),
+            _ => None,
+        })
+        .collect();
+    MacdSeries {
+        line,
+        signal,
+        histogram,
+    }
+}
+
+/// Bollinger bands around the `period` SMA at `deviations` standard
+/// deviations.
+pub fn bollinger(closes: &[f64], period: usize, deviations: f64) -> Bollinger {
+    let middle = sma(closes, period);
+    let mut upper = vec![None; closes.len()];
+    let mut lower = vec![None; closes.len()];
+    for i in period.saturating_sub(1)..closes.len() {
+        let Some(m) = middle[i] else { continue };
+        let window = &closes[i + 1 - period..=i];
+        let variance = window.iter().map(|v| (v - m).powi(2)).sum::<f64>() / period as f64;
+        let deviation = variance.sqrt() * deviations;
+        upper[i] = Some(m + deviation);
+        lower[i] = Some(m - deviation);
+    }
+    Bollinger {
+        middle,
+        upper,
+        lower,
+    }
+}
+
+/// Ichimoku Kinko Hyo over the candle series. The conversion (Tenkan) and
+/// base (Kijun) lines are range midpoints; the spans are those lines pushed
+/// `ICHIMOKU_KIJUN` candles forward — stored at their draw index — and
+/// Chikou is the close pulled the same distance back.
+pub fn ichimoku(candles: &[Candle]) -> Ichimoku {
+    let n = candles.len();
+    let displacement = ICHIMOKU_KIJUN;
+    let midpoint = |period: usize, end: usize| -> Option<f64> {
+        (end + 1 >= period).then(|| {
+            let window = &candles[end + 1 - period..=end];
+            let high = window
+                .iter()
+                .map(|c| c.high)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let low = window.iter().map(|c| c.low).fold(f64::INFINITY, f64::min);
+            (high + low) / 2.0
+        })
+    };
+    let tenkan: Vec<Option<f64>> = (0..n).map(|i| midpoint(ICHIMOKU_TENKAN, i)).collect();
+    let kijun: Vec<Option<f64>> = (0..n).map(|i| midpoint(ICHIMOKU_KIJUN, i)).collect();
+    let span_a: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            if i < displacement {
+                return None;
+            }
+            match (tenkan[i - displacement], kijun[i - displacement]) {
+                (Some(t), Some(k)) => Some((t + k) / 2.0),
+                _ => None,
+            }
+        })
+        .collect();
+    let span_b: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            (i >= displacement)
+                .then(|| midpoint(ICHIMOKU_SENKOU, i - displacement))
+                .flatten()
+        })
+        .collect();
+    let chikou: Vec<Option<f64>> = (0..n)
+        .map(|i| candles.get(i + displacement).map(|c| c.close))
+        .collect();
+    Ichimoku {
+        tenkan,
+        kijun,
+        span_a,
+        span_b,
+        chikou,
+    }
+}
+
+/// A moving-average crossover: `fast` closing above `slow` is a golden
+/// cross (bullish regime change), below a death cross.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaCross {
+    Golden,
+    Death,
+}
+
+impl MaCross {
+    pub fn label(&self) -> &'static str {
+        match self {
+            MaCross::Golden => "Golden cross",
+            MaCross::Death => "Death cross",
+        }
+    }
+
+    pub fn is_bullish(&self) -> bool {
+        matches!(self, MaCross::Golden)
+    }
+}
+
+/// Detects the crossovers of two moving-average series (e.g. the SMA 50 and
+/// SMA 200 for the classic golden/death cross), as `(candle index, cross)`.
+pub fn ma_crosses(fast: &[Option<f64>], slow: &[Option<f64>]) -> Vec<(usize, MaCross)> {
+    let mut out = Vec::new();
+    for i in 1..fast.len().min(slow.len()) {
+        if let (Some(prev_fast), Some(fast), Some(prev_slow), Some(slow)) =
+            (fast[i - 1], fast[i], slow[i - 1], slow[i])
+        {
+            if prev_fast <= prev_slow && fast > slow {
+                out.push((i, MaCross::Golden));
+            } else if prev_fast >= prev_slow && fast < slow {
+                out.push((i, MaCross::Death));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,6 +1266,137 @@ mod tests {
             figures.windows(2).all(|w| w[0].start <= w[1].start),
             "{figures:?}"
         );
+    }
+
+    // --- Mathematical indicators ----------------------------------------------
+
+    #[test]
+    fn sma_averages_the_last_n_values() {
+        let values = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(
+            sma(&values, 3),
+            vec![None, None, Some(2.0), Some(3.0), Some(4.0)]
+        );
+        assert_eq!(
+            sma(&values, 0),
+            vec![None; 5],
+            "a zero period is never ready"
+        );
+        assert_eq!(sma(&values, 5).last(), Some(&Some(3.0)));
+    }
+
+    #[test]
+    fn ema_seeds_with_the_sma_then_smooths() {
+        // alpha = 2 / (3 + 1) = 0.5: seed 2, then 0.5*4 + 0.5*2 = 3, 0.5*5 + 0.5*3 = 4.
+        let values = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(
+            ema(&values, 3),
+            vec![None, None, Some(2.0), Some(3.0), Some(4.0)]
+        );
+        assert!(ema(&values, 10).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn rsi_reads_one_way_moves_as_extremes() {
+        let up: Vec<f64> = (0..20).map(|i| 100.0 + i as f64).collect();
+        let rsi_up = rsi(&up, 14);
+        assert_eq!(rsi_up[..14], vec![None; 14]);
+        assert_eq!(rsi_up[14], Some(100.0), "a pure rally is overbought");
+
+        let down: Vec<f64> = (0..20).map(|i| 100.0 - i as f64).collect();
+        assert_eq!(rsi(&down, 14)[14], Some(0.0), "a pure slide is oversold");
+
+        let flat = vec![100.0; 20];
+        assert_eq!(rsi(&flat, 14)[14], Some(50.0), "no movement: neutral");
+    }
+
+    #[test]
+    fn rsi_uses_wilder_smoothing() {
+        // Hand-computed: period 2 over [10, 11, 10.5, 11.5].
+        // Seed: gains 0.5, losses 0.25 -> RSI 66.67; next: gains 0.75,
+        // losses 0.125 -> RSI 85.71.
+        let values = rsi(&[10.0, 11.0, 10.5, 11.5], 2);
+        let (a, b) = (values[2].expect("seed"), values[3].expect("smoothed"));
+        assert!((a - 66.666_7).abs() < 1e-3, "{a}");
+        assert!((b - 85.714_3).abs() < 1e-3, "{b}");
+    }
+
+    #[test]
+    fn macd_turns_positive_in_an_uptrend_after_warmup() {
+        let up: Vec<f64> = (0..60).map(|i| 100.0 + i as f64).collect();
+        let macd = macd(&up, 12, 26, 9);
+        assert_eq!(macd.line[..25], vec![None; 25], "defined from the slow EMA");
+        assert!(macd.line[25].expect("seeded") > 0.0, "fast above slow");
+        assert_eq!(macd.signal[..25 + 8], vec![None; 33], "signal needs 9 more");
+        assert!(macd.signal[33].is_some());
+        assert_eq!(
+            macd.histogram[33],
+            Some(macd.line[33].unwrap() - macd.signal[33].unwrap())
+        );
+    }
+
+    #[test]
+    fn bollinger_bands_collapse_on_a_flat_series_and_spread_with_noise() {
+        let flat = vec![100.0; 10];
+        let bb = bollinger(&flat, 5, 2.0);
+        assert_eq!(bb.middle[4], Some(100.0));
+        assert_eq!(bb.upper[4], Some(100.0));
+        assert_eq!(bb.lower[4], Some(100.0));
+
+        // Mean 100, population variance 50, sd ~7.07: bands at ±14.14.
+        let noisy = vec![100.0, 90.0, 110.0, 100.0];
+        let bb = bollinger(&noisy, 4, 2.0);
+        assert!((bb.upper[3].unwrap() - 114.142).abs() < 1e-2, "{bb:?}");
+        assert!((bb.lower[3].unwrap() - 85.858).abs() < 1e-2, "{bb:?}");
+    }
+
+    #[test]
+    fn ichimoku_lines_are_range_midpoints_displaced() {
+        // Rising series: the Tenkan at 8 spans the whole window's range.
+        let candles: Vec<Candle> = (0..80)
+            .map(|i| {
+                candle(
+                    i as i64,
+                    100.0 + i as f64,
+                    101.0 + i as f64,
+                    99.0 + i as f64,
+                    100.0 + i as f64,
+                )
+            })
+            .collect();
+        let ichi = ichimoku(&candles);
+        assert_eq!(ichi.tenkan[..8], vec![None; 8]);
+        // Tenkan at 8: (max high 109 + min low 99) / 2 = 104.
+        assert_eq!(ichi.tenkan[8], Some(104.0));
+        // Kijun at 25: (max high 126 + min low 99) / 2 = 112.5.
+        assert_eq!(ichi.kijun[25], Some(112.5));
+        // The spans are drawn 26 candles later: span A at 51 is (tenkan 25 + kijun 25) / 2.
+        assert_eq!(ichi.span_a[50], None, "before the displacement");
+        let expected_a = (ichi.tenkan[25].unwrap() + ichi.kijun[25].unwrap()) / 2.0;
+        assert_eq!(ichi.span_a[51], Some(expected_a));
+        // Span B at 77 is the 52-range midpoint ending at candle 51:
+        // (max high 152 + min low 99) / 2 = 125.5.
+        assert_eq!(ichi.span_b[76], None, "the 52-range is not seeded earlier");
+        assert_eq!(ichi.span_b[77], Some(125.5));
+        // Chikou is the close 26 candles ahead.
+        assert_eq!(ichi.chikou[0], Some(126.0));
+        assert_eq!(ichi.chikou[54], None, "nothing to project at the end");
+    }
+
+    #[test]
+    fn ma_crosses_detect_golden_and_death() {
+        let slow = vec![Some(2.0); 4];
+        let fast_up = vec![Some(1.0), Some(1.0), Some(3.0), Some(3.0)];
+        assert_eq!(ma_crosses(&fast_up, &slow), vec![(2, MaCross::Golden)]);
+        assert!(MaCross::Golden.is_bullish());
+
+        let fast_down = vec![Some(3.0), Some(3.0), Some(1.0), Some(1.0)];
+        assert_eq!(ma_crosses(&fast_down, &slow), vec![(2, MaCross::Death)]);
+        assert!(!MaCross::Death.is_bullish());
+
+        // Warm-up holes: undefined values never cross.
+        let hole = vec![None, Some(1.0), Some(1.0), Some(1.0)];
+        assert!(ma_crosses(&hole, &slow).is_empty());
     }
 
     #[test]

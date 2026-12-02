@@ -620,3 +620,36 @@ fainter secondary line for necklines and triangle boundaries).
   one more checkbox item in the *Analysis* menu, one more branch in
   `build_overlay`/`draw_overlay` — the canvas memo picks the change up
   through the toggle struct in its key.
+
+## D-022 — Mathematical indicators: overlays on the price plot and oscillator panes
+
+**Decision:** the chart's Analysis menu grows a *Price indicators* group
+(moving averages, Bollinger bands, Ichimoku cloud) and an *Oscillators* group
+(RSI 14, MACD 12/26/9). All computations live in `src/analysis.rs` as pure,
+unit-tested functions; `chart.rs` only maps results onto the view box.
+
+- **Moving averages:** SMA 20/50/200 and EMA 12/26 drawn over the price plot
+  (period longer = more opaque; EMAs fainter than SMAs). The classic SMA
+  50 × SMA 200 crossovers are detected (`ma_crosses`): a *golden cross* (fast
+  closes above slow) or *death cross* gets a marker dot on the plot and a
+  footer event. EMA seeds with the SMA of the first `period` samples and
+  smooths with `2 / (period + 1)`.
+- **Bollinger bands:** 20-period SMA ± 2 population standard deviations; the
+  envelope is filled faintly and the three lines stroked.
+- **Ichimoku:** Tenkan (9) and Kijun (26) range midpoints, Senkou spans A/B
+  and Chikou displaced by 26. Simplification: the spans are drawn at the
+  index they are computed for minus the 26-candle displacement (the cloud's
+  *future* projection beyond the last candle is not rendered, since the plot
+  maps exactly the fetched series), and Chikou is the close pulled 26 candles
+  back. The cloud area between spans A and B is filled faintly.
+- **Oscillator panes:** RSI and MACD are not price-scaled, so each gets its
+  own canvas below the price plot (fixed 96 pt height, same x alignment and
+  padding as the price canvas, memoized per toggle + series identity). RSI
+  uses Wilder's smoothing (flat series read 50, one-way moves 100/0) with
+  30/70 zone lines; MACD draws the histogram around a zero line (green
+  positive, red negative) plus MACD and signal lines on a symmetric scale.
+- **Readouts:** a second footer strip (mono, muted) shows the latest value of
+  every enabled indicator (`SMA 20 …`, `RSI …`, `MACD … / …`); crosses join
+  the event footer as *Golden cross* / *Death cross*.
+- **RSI edge cases:** `loss == 0` reads 100 (overbought), a perfectly flat
+  series 50; both are unit-tested along Wilder's smoothing by hand.

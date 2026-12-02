@@ -37,6 +37,13 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   neckline, also listed in the footer. Toggling an item applies it immediately without
   closing the menu. When levels, the channel or figures are on, the price scale widens
   to the wick extremes so they always fit the plot.
+- **Mathematical indicators** (D-022), in the same menu: moving averages (SMA 20/50/200
+  + EMA 12/26, with golden/death cross markers on the SMA 50 × SMA 200 crossovers),
+  Bollinger bands (20, ±2σ, envelope filled), Ichimoku Kinko Hyo (Tenkan, Kijun, cloud
+  between the Senkou spans, Chikou) — all overlaid on the price plot; RSI (14) and MACD
+  (12, 26, 9) get their own oscillator panes below the price plot (30/70 zones for RSI,
+  histogram + signal line for MACD). A muted footer strip shows each enabled
+  indicator's latest value.
 - **Standalone chart runs** (debugging/snapshots): `cargo run -- --chart MSFT --snap
   chart.png` opens just that chart window.
 - **Crosshair inspection** (Yahoo/Google-Finance style): move the pointer over the plot
