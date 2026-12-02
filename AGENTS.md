@@ -53,7 +53,7 @@ Update the docs with **every** behaviour-changing commit:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo run -- --snap target/rustytrade.png --tree   # headless render + element dump
+cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree   # headless render + element dump
 ```
 
 ## Project layout

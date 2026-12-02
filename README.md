@@ -219,7 +219,7 @@ Debug builds include Rune's headless CLI. Render a PNG and dump the element tree
 without opening a window:
 
 ```sh
-cargo run -- --snap target/rustytrade.png --tree
+cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree
 ```
 
 ## Tests
