@@ -59,8 +59,12 @@ cargo run -- --snap target/rustytrade.png --tree   # headless render + element d
 ## Project layout
 
 - `src/main.rs` — app state, view, scheduling, state tests.
-- `src/config.rs` — user-editable YAML config file (`config.yaml`: chart axis side);
-  defaults on missing/invalid input, unit tests over explicit paths.
+- `src/config.rs` — user-editable YAML config file (`config.yaml`: chart axis side,
+  windowing backend, chart line, theme); defaults on missing/invalid input, unit
+  tests over explicit paths.
+- `src/theme.rs` — window appearance: `auto|light|dark|transparent` palette setting
+  with page opacity for transparent windows, `-theme`/`--theme` CLI override parsing,
+  and the process-wide resolution every window uses (D-026), unit tested.
 - `src/provider.rs` — the `MarketProvider` trait (the seam between the UI and the
   data source), domain types (`Quote`, `Candle` with OHLC, `Range`, `NewsItem`,
   `SymbolMatch`),

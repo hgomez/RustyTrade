@@ -15,6 +15,7 @@ mod persist;
 mod provider;
 mod quote;
 mod sheet;
+mod theme;
 mod time;
 mod yahoo;
 
@@ -904,14 +905,14 @@ fn status_line(s: &State) -> String {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let k = Kit::neutral(cx.system_dark());
+    let k = Kit::neutral(theme::dark(cx.system_dark()));
     let mut layer = Vec::new();
     let [top, right, bottom, left] = cx.safe_area();
     let padded = |el: El| {
         col()
             .w_full()
             .h_full()
-            .fill(k.c.page) // root fill: Rune's window clear color comes from here
+            .fill(theme::page_fill(&k)) // root fill: Rune's window clear color comes from here
             .pt(20.0 + top)
             .pr(20.0 + right)
             .pb(20.0 + bottom)
@@ -951,7 +952,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .gap(12.0)
-        .fill(k.c.page)
+        .fill(theme::page_fill(&k))
         .child(menu_bar_row(s, &k, &mut layer))
         .child(
             row()
@@ -1133,8 +1134,15 @@ fn force_x11(args: &[String]) {
 fn force_x11(_args: &[String]) {}
 
 fn main() {
+    // `-theme`/`--theme` overrides the config file's appearance and is stripped
+    // from the arguments (so Rune's own flag parsing and the windowed/headless
+    // detection never see it); the process-wide appearance is installed before
+    // any window opens.
+    let (theme_override, args) =
+        theme::parse_override(&std::env::args().skip(1).collect::<Vec<_>>());
+    theme::init(config::load().theme.into(), theme_override);
+
     // `--chart SYMBOL` runs the chart window standalone (headless snapshots, debugging).
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == "--chart") {
         let symbol = args
             .get(pos + 1)
@@ -1161,10 +1169,12 @@ fn main() {
     let mut spec = AppSpec::new("RustyTrade", (1080.0, 640.0), || unreachable!(), view);
     spec.poll = Some(poll);
     spec.on_key = Some(app_key);
-    let mut watchlist_app = App::new(spec)
-        .on_placement(watchlist_placement)
-        .on_window_geometry(watchlist_geometry)
-        .on_quit(watchlist_quit);
+    let mut watchlist_app = theme::decorate(
+        App::new(spec)
+            .on_placement(watchlist_placement)
+            .on_window_geometry(watchlist_geometry)
+            .on_quit(watchlist_quit),
+    );
     if let Some(window) = saved.as_ref().and_then(|saved| saved.watchlist_window)
         && !window.is_unset()
     {

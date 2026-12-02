@@ -765,3 +765,43 @@ packages alongside the tarballs, from the same prebuilt binaries (no
   actions (checkout, artifact upload/download) plus the preinstalled Docker
   CLI, so the Plumber allowlist (D-019) needed no change; GHCR login goes
   through `docker login --password-stdin` with the job's own token.
+
+## D-026 — Window appearance: a `theme` setting (auto/light/dark/transparent) with a CLI override
+
+**Decision:** the palette every window resolves is no longer hard-wired to the
+system's light/dark preference: a `theme:` block in the config file
+(`appearance: auto|light|dark|transparent` plus an `opacity: 0.0–1.0` for the
+transparent case), overridable per run with `-theme`/`--theme` on the command
+line:
+
+- **One process-wide resolution.** `src/theme.rs` holds the
+  `Appearance`/`Settings` types, the CLI parsing and the process-wide
+  `OnceLock` installed once in `main` before any window opens (config value +
+  CLI override, opacity clamped into 0.0..=1.0). The decision logic lives as
+  pure functions on `Settings` (`dark`, `transparent`, `page_fill`,
+  `window_options`, `color_scheme`), so unit tests cover every appearance
+  without touching the global; only the `init` semantics (first install wins)
+  is tested through it.
+- **`auto` is exactly the previous behavior** (`cx.system_dark()`, Rune's
+  portal/gsettings/KDE/GTK detection on Linux); `light`/`dark` force the
+  palette *and* the native window chrome (`App::color_scheme`);
+  `transparent` keeps the system palette (chrome follows the system) and
+  paints the page fill at the configured opacity over a compositor-transparent
+  window (`WindowOptions { transparent: true }`). Every window (watchlist,
+  charts, news, quote sheets) goes through one `theme::decorate` helper so the
+  options stay consistent, and every `Kit::neutral(cx.system_dark())` call
+  site resolves through `theme::dark`.
+- **The CLI flag is consumed by the app, not by Rune.** Rune's `--theme` flag
+  is developer tooling: it is parsed from the command line only in debug
+  builds (D-025), never in the release binary. The app therefore parses its
+  own `-theme`/`--theme` (both `=value` and space forms) and strips the flag
+  from the argument list before Rune and the windowed/headless detection see
+  it; an unknown value warns on stderr and leaves the config value in effect
+  (same fail-soft policy as the config file itself). The opacity is only
+  configurable in the file.
+- **Fills, not themes.** Only the page fill (the window's clear colour) goes
+  translucent; every other surface keeps its theme colour, so `transparent`
+  windows stay readable over any desktop — the desktop shows through the
+  padding and the page, rows and panels keep their own translucent-on-page
+  look. Composite transparency needs a compositor (on X11, a compositing
+  window manager).

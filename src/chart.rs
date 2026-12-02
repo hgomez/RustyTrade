@@ -22,6 +22,7 @@ use crate::analysis;
 use crate::config::{ChartLine, YAxisSide};
 use crate::persist;
 use crate::provider::{self, Range};
+use crate::theme;
 use crate::time;
 
 /// A drag selection in progress: candle indices under the press anchor and the
@@ -458,7 +459,7 @@ pub fn app_for(
         on_key: Some(chart_key),
         ..AppSpec::new(title, (960.0, 600.0), || unreachable!(), window_view)
     };
-    let mut app = App::new(spec);
+    let mut app = theme::decorate(App::new(spec));
     if persist_state {
         app = app
             .on_placement(chart_placement)
@@ -1312,15 +1313,20 @@ fn axis_label(candles: &[provider::Candle], index: usize, intraday: bool) -> Str
 
 /// The chart window's whole view.
 pub fn window_view(s: &ChartState, cx: &mut Cx<ChartState>) -> El {
-    let k = Kit::neutral(cx.system_dark());
+    let k = Kit::neutral(theme::dark(cx.system_dark()));
     if s.symbol.is_empty() {
-        return col().w_full().h_full().center().fill(k.c.page).child(
-            text("Click a quote in the RustyTrade watchlist to plot it")
-                .font(type_::BODY)
-                .color(k.c.text_muted),
-        );
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .fill(theme::page_fill(&k))
+            .child(
+                text("Click a quote in the RustyTrade watchlist to plot it")
+                    .font(type_::BODY)
+                    .color(k.c.text_muted),
+            );
     }
-    chart_body(s, &k, cx.system_dark())
+    chart_body(s, &k, theme::dark(cx.system_dark()))
 }
 
 fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
@@ -1425,7 +1431,7 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         .w_full()
         .h_full()
         .gap(10.0)
-        .fill(k.c.page)
+        .fill(crate::theme::page_fill(k))
         .child(header)
         .child(row().w_full().gap(8.0).child(picker).child(analysis_menu))
         .child(chart_custom_row(s, k));

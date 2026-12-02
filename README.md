@@ -107,7 +107,9 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   so which windows were open is restored but positions are not.
 - **Clear error reporting**: network or parse failures are shown inline on the row,
   never silently swallowed.
-- Light and dark themes following the system preference (`Kit::neutral`).
+- Light and dark themes following the system preference (`Kit::neutral`), or a
+  forced appearance — `light`, `dark` or `transparent` (with a configurable page
+  opacity) — from the config file or `-theme` on the command line.
 
 Default watchlist: `AAPL`, `MSFT`, `NVDA`, `GOOGL`, `AMZN`, `TSLA`, `^FCHI`, `BTC-EUR`.
 
@@ -135,7 +137,19 @@ backend: auto
 
 # How a chart's close-price line is drawn: smooth (default) or straight.
 chart_line: smooth
+
+# Window appearance: auto (follow the system's light/dark preference, the
+# default), light, dark, or transparent (system palette over a translucent
+# page fill — the desktop shows through).
+theme:
+  appearance: auto
+  # Page fill opacity for transparent windows, 0.0 (invisible) to 1.0 (opaque).
+  opacity: 0.85
 ```
+
+The same setting can be forced per run from the command line, overriding the
+config file: `rustytrade -theme dark` (or `--theme`, with `=` or a space; the
+opacity only comes from the config file).
 
 ## Requirements
 

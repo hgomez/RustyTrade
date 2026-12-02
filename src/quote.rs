@@ -25,6 +25,7 @@ use rune_kit::{
 use crate::descriptor::{self, Descriptor};
 use crate::persist;
 use crate::provider;
+use crate::theme;
 use crate::time;
 use crate::{Row, RowCell, open_solo_chart, sort_row_list, valid_symbol};
 
@@ -512,7 +513,7 @@ pub fn app_for(
         on_key: Some(quote_key),
         ..AppSpec::new(title, (960.0, 620.0), || unreachable!(), window_view)
     };
-    let mut app = App::new(spec);
+    let mut app = theme::decorate(App::new(spec));
     if persist_state {
         app = app
             .on_placement(quote_placement)
@@ -571,14 +572,14 @@ fn title_text(s: &QuoteState) -> String {
 
 /// The quote-sheet window's whole view.
 pub fn window_view(s: &QuoteState, cx: &mut Cx<QuoteState>) -> El {
-    let k = Kit::neutral(cx.system_dark());
+    let k = Kit::neutral(theme::dark(cx.system_dark()));
     let mut layer = Vec::new();
     let [top, right, bottom, left] = cx.safe_area();
     let padded = |el: El| {
         col()
             .w_full()
             .h_full()
-            .fill(k.c.page) // root fill: Rune's window clear color comes from here
+            .fill(theme::page_fill(&k)) // root fill: Rune's window clear color comes from here
             .pt(20.0 + top)
             .pr(20.0 + right)
             .pb(20.0 + bottom)
@@ -621,7 +622,7 @@ pub fn window_view(s: &QuoteState, cx: &mut Cx<QuoteState>) -> El {
         .w_full()
         .h_full()
         .gap(10.0)
-        .fill(k.c.page)
+        .fill(theme::page_fill(&k))
         .child(sheet_menu_bar(s, &k, &mut layer))
         .child(
             row()

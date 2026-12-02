@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::theme::{self, Appearance};
+
 /// Which side of the plot a chart's price axis (gridline labels) sits on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +63,44 @@ pub struct Config {
     /// How the chart line is drawn (default: smooth).
     #[serde(default)]
     pub chart_line: ChartLine,
+    /// Window appearance: palette and page translucency (default: auto).
+    #[serde(default)]
+    pub theme: ThemeConfig,
+}
+
+/// The config file's `theme:` block: which appearance the windows use and, for
+/// `transparent`, the page fill's opacity (0.0–1.0, clamped). Converted into the
+/// process-wide [`theme::Settings`] once at startup.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ThemeConfig {
+    /// `auto` (follow the system), `light`, `dark` or `transparent`.
+    #[serde(default)]
+    pub appearance: Appearance,
+    /// Page fill opacity for `transparent` windows.
+    #[serde(default = "default_theme_opacity")]
+    pub opacity: f64,
+}
+
+fn default_theme_opacity() -> f64 {
+    f64::from(theme::DEFAULT_OPACITY)
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        ThemeConfig {
+            appearance: Appearance::Auto,
+            opacity: default_theme_opacity(),
+        }
+    }
+}
+
+impl From<ThemeConfig> for theme::Settings {
+    fn from(config: ThemeConfig) -> Self {
+        theme::Settings {
+            appearance: config.appearance,
+            opacity: config.opacity as f32,
+        }
+    }
 }
 
 /// The config file's path (`RUSTYTRADE_CONFIG` overrides the default config location).
@@ -124,7 +164,18 @@ const DEFAULT_TEMPLATE: &str = "\
 \n\
 # How a chart's close-price line is drawn: smooth (a spline through the\n\
 # closes, the default) or straight (segments between the closes).\n\
-#chart_line: smooth\n";
+#chart_line: smooth\n\
+\n\
+# Window appearance: auto (follow the system's light/dark preference, the\n\
+# default), light, dark, or transparent (system palette over a translucent\n\
+# page fill — the desktop shows through).\n\
+#theme:\n\
+#  appearance: auto\n\
+#  # Page fill opacity for transparent windows, 0.0 (invisible) to 1.0 (opaque).\n\
+#  opacity: 0.85\n\
+\n\
+# The same setting can be forced per run from the command line, overriding the\n\
+# config file: rustytrade -theme dark (or --theme, with `=` or a space).\n";
 
 /// Writes [`DEFAULT_TEMPLATE`] to the config path when no file exists (a file
 /// created in between is never clobbered). Errors surface on stderr, never
@@ -238,6 +289,43 @@ mod tests {
             ChartLine::Smooth,
             "unknown: default"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_theme_block_is_configured_in_the_file() {
+        let dir = temp_dir("theme");
+        let path = dir.join("config.yaml");
+        assert_eq!(
+            load_at(&path).theme,
+            ThemeConfig::default(),
+            "missing file: auto at the default opacity"
+        );
+        write(&path, "theme:\n  appearance: dark\n");
+        assert_eq!(load_at(&path).theme.appearance, Appearance::Dark);
+        assert_eq!(
+            load_at(&path).theme.opacity,
+            ThemeConfig::default().opacity,
+            "missing opacity: default"
+        );
+        write(&path, "theme:\n  appearance: transparent\n  opacity: 0.5\n");
+        assert_eq!(load_at(&path).theme.appearance, Appearance::Transparent);
+        assert_eq!(load_at(&path).theme.opacity, 0.5);
+        write(&path, "theme:\n  opacity: 0.3\n");
+        assert_eq!(
+            load_at(&path).theme.appearance,
+            Appearance::Auto,
+            "missing appearance: auto"
+        );
+        assert_eq!(load_at(&path).theme.opacity, 0.3);
+        write(&path, "theme:\n  appearance: black\n");
+        assert_eq!(
+            load_at(&path),
+            Config::default(),
+            "unknown appearance: the whole file falls back"
+        );
+        write(&path, "theme:\n  opacity: half\n");
+        assert_eq!(load_at(&path), Config::default(), "non-numeric opacity");
         let _ = fs::remove_dir_all(&dir);
     }
 
