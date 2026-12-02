@@ -686,3 +686,38 @@ results onto the view box.
   level prices (`Fib 38.2 % … · 50 % … · 61.8 % …`).
 - **Menu placement:** *Volume histogram* and *Fibonacci retracements* join
   the *Price action* group of the Analysis menu, as plain checkbox items.
+
+## D-024 — Native Linux packages: `.deb` and `.rpm` in the release workflow
+
+**Decision:** the release workflow packages the Linux binaries as native
+packages alongside the tarballs, from the same prebuilt binaries (no
+`cargo-deb`/`cargo-generate-rpm` dependency, no rebuild):
+
+- **DEB** (Debian 12/13, Ubuntu 24.04 LTS, 26.04 LTS; amd64/arm64), built
+  with `dpkg-deb` from a plain control file. `Depends` covers glibc and the
+  libraries winit `dlopen()`s at runtime (Wayland and X11 backends:
+  `libwayland-client0`, `libwayland-cursor0`, `libxkbcommon0`,
+  `libxkbcommon-x11-0`, `libx11-6`, `libxcursor1`, `libxrandr2`, `libxi6`),
+  so `apt install ./rustytrade_*.deb` pulls a complete runtime.
+- **RPM** (Fedora, RHEL 10+, openSUSE Tumbleweed / Leap 15.6+;
+  x86_64/aarch64), built with `rpmbuild` from a minimal spec wrapping the
+  prebuilt binary. Automatic dependency processing records the glibc symbols
+  actually referenced; the `dlopen()`ed GUI libraries are declared as
+  `Recommends` under both the Fedora (`libxkbcommon`,
+  `libwayland-client`, …) and openSUSE (`libxkbcommon-x11-0`,
+  `libwayland-client0`, …) package names — one RPM per architecture
+  installs on all three families, and dnf/zypper resolve the weak
+  dependencies per distro.
+- **glibc baseline:** the Linux targets now build inside a `debian:12`
+  container instead of on the Ubuntu 24.04 runners, so the binaries are
+  linked against glibc 2.36 — the floor of the oldest supported distro
+  (Debian 12). This is why the same `.deb`/`.rpm`/tarball runs on Debian 12
+  through Ubuntu 26.04; RHEL 9 (glibc 2.34) is below the baseline and not
+  supported.
+- **Workflow shape:** the Linux builds move to a dedicated `build-linux` job
+  (container + apt bootstrap of Rust 1.100 and `rpm`); the `release` job
+  needs both jobs and uploads everything unchanged (all artifacts land in
+  the same `dist/` layout with sibling `.sha256` files).
+- The packaging steps were exercised end-to-end in a local `debian:12`
+  container before merging (dpkg-deb control metadata, rpmbuild requires /
+  recommends / file list).

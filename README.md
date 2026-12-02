@@ -145,6 +145,16 @@ chart_line: smooth
   libwayland-dev`). A Vulkan driver (e.g. `mesa-vulkan-drivers`) for GPU rendering;
   headless `--snap` runs need neither a display nor XKB.
 
+## Packages
+
+Releases ship native Linux packages built from the same binaries as the tarballs:
+`.deb` for Debian 12/13 and Ubuntu 24.04/26.04 LTS, `.rpm` for Fedora, RHEL 10+ and
+openSUSE Tumbleweed / Leap 15.6+ (amd64/arm64). Grab them from the
+[releases page](https://github.com/hgomez/RustyTrade/releases) and install with your
+distro's package manager (`apt install ./rustytrade_*.deb`, `dnf install
+./rustytrade-*.rpm` or `zypper install ./rustytrade-*.rpm`); the packages depend on
+the Wayland/X11 runtime libraries they need. See [BUILD.md](BUILD.md) for details.
+
 ## Build and release
 
 See [BUILD.md](BUILD.md) for build prerequisites, the release checklist and the

@@ -44,9 +44,12 @@ cargo run -- --snap target/rustytrade.png --tree
 Releases are cut from `main` by pushing a `vX.Y.Z` tag. The
 [`.github/workflows/release.yml`](.github/workflows/release.yml) workflow then
 builds the release binary for all six supported targets on native runners
-(Linux x86_64/aarch64, Windows x86_64/aarch64, macOS aarch64, plus
-macOS x86_64 cross-compiled from a macOS arm64 host) and publishes every
-archive and its SHA-256 checksum on the automatically created GitHub Release.
+(Linux x86_64/aarch64 inside a `debian:12` container, Windows x86_64/aarch64,
+macOS aarch64, plus macOS x86_64 cross-compiled from a macOS arm64 host) and
+publishes every archive and its SHA-256 checksum on the automatically created
+GitHub Release. The Linux job also packages the binaries as `.deb`
+(Debian 12/13, Ubuntu 24.04/26.04) and `.rpm` (Fedora, RHEL 10+,
+openSUSE Tumbleweed / Leap 15.6+) archives.
 Versioning is `MAJOR.MINOR.PATCH`, tagged `vX.Y.Z` to match the `version`
 field in `Cargo.toml`.
 
@@ -83,10 +86,10 @@ field in `Cargo.toml`.
    `https://github.com/hgomez/RustyTrade/releases/tag/vX.Y.Z` carries one
    archive per target:
 
-   | Target | Asset |
+   | Target | Assets |
    | --- | --- |
-   | Linux x86_64 | `rustytrade-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
-   | Linux aarch64 | `rustytrade-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` |
+   | Linux x86_64 | `rustytrade-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`, `rustytrade_X.Y.Z-1_amd64.deb`, `rustytrade-X.Y.Z-1.x86_64.rpm` |
+   | Linux aarch64 | `rustytrade-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz`, `rustytrade_X.Y.Z-1_arm64.deb`, `rustytrade-X.Y.Z-1.aarch64.rpm` |
    | macOS x86_64 | `rustytrade-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
    | macOS aarch64 | `rustytrade-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
    | Windows x86_64 | `rustytrade-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
@@ -97,6 +100,14 @@ field in `Cargo.toml`.
    ```sh
    sha256sum -c rustytrade-vX.Y.Z-*.sha256
    ```
+
+   The Linux binaries are built inside a `debian:12` container (glibc 2.36
+   baseline). The native packages install with the distro's package manager:
+
+   | Family | Distributions | Install |
+   | --- | --- | --- |
+   | DEB | Debian 12/13, Ubuntu 24.04 LTS, 26.04 LTS | `sudo apt install ./rustytrade_X.Y.Z-1_amd64.deb` |
+   | RPM | Fedora, RHEL 10+, openSUSE Tumbleweed / Leap 15.6+ | `sudo dnf install ./rustytrade-X.Y.Z-1.x86_64.rpm` (openSUSE: `sudo zypper install ...`) |
 
 6. **Edit the release notes** if needed
    (`gh release edit vX.Y.Z --notes ...`): `--generate-notes` fills in the

@@ -8,6 +8,12 @@ name: Release
 # Linux->Windows/macOS cross-compilation (wgpu's native toolchains make that
 # fragile); everything else uses the same pinned-action / least-privilege
 # conventions as ci.yml.
+#
+# The Linux targets build inside a `debian:12` container: the resulting
+# binaries are linked against glibc 2.36, the oldest baseline we support
+# (Debian 12, Ubuntu 24.04+, RHEL 10, openSUSE Leap 15.6+/Tumbleweed). The
+# same job additionally packages them as `.tar.gz`, `.deb` (dpkg-deb) and
+# `.rpm` (rpmbuild) archives, all uploaded to the release.
 
 on:
   push:
@@ -27,11 +33,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Native runners.
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+          # Native runners. Linux builds live in the `build-linux` job below
+          # (Debian 12 container for the glibc baseline + native packaging).
           - os: macos-latest # arm64 host
             target: aarch64-apple-darwin
           - os: windows-latest
@@ -54,13 +57,6 @@ jobs:
           rustup toolchain install 1.100 --profile minimal
           rustup default 1.100
           rustup target add ${{ matrix.target }}
-
-      - name: Install Linux dev libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libwayland-dev
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
@@ -108,10 +104,157 @@ jobs:
           path: dist/
           retention-days: 7
 
+  build-linux:
+    name: Build ${{ matrix.target }}
+    # Debian 12 container: the binaries link against glibc 2.36, the oldest
+    # baseline we support (Debian 12, Ubuntu 24.04+, RHEL 10, openSUSE Leap
+    # 15.6+/Tumbleweed). The same job packages the binaries as .tar.gz, .deb
+    # and .rpm.
+    runs-on: ${{ matrix.os }}
+    container: debian:12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            rpm_arch: aarch64
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential curl ca-certificates libxkbcommon-dev libwayland-dev rpm
+
+      - name: Setup Rust toolchain
+        # Same pinned toolchain as ci.yml; rustup is not preinstalled inside
+        # the container. `target add` is a no-op when the host triple already
+        # matches (native builds).
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.100
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Add the Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package (tar.gz)
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          out="rustytrade-${tag}-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/rustytrade" "${out}"
+          tar -czf "${out}.tar.gz" "${out}"
+          mkdir dist
+          mv "${out}" "${out}.tar.gz" dist/
+
+      - name: Package (deb)
+        # dpkg-deb wraps the prebuilt binary; the Depends list covers glibc
+        # and the libraries winit dlopen()s at runtime (Wayland and X11
+        # backends), so `apt install` pulls a complete runtime.
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          out="rustytrade_${version}-1_${{ matrix.deb_arch }}.deb"
+          rm -rf pkg
+          mkdir -p pkg/DEBIAN
+          install -D -m 755 "target/${{ matrix.target }}/release/rustytrade" pkg/usr/bin/rustytrade
+          cat > pkg/DEBIAN/control <<EOF
+          Package: rustytrade
+          Version: ${version}-1
+          Section: utils
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Maintainer: Henri Gomez <henri.gomez@gmail.com>
+          Homepage: https://github.com/hgomez/RustyTrade
+          Depends: libc6 (>= 2.36), libgcc-s1, libwayland-client0, libwayland-cursor0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxrandr2, libxi6
+          Description: Spreadsheet-style market quote viewer (Rune UI, Yahoo Finance data)
+          EOF
+          dpkg-deb --build --root-owner-group pkg "$out"
+          mv "$out" dist/
+
+      - name: Package (rpm)
+        # rpmbuild wraps the prebuilt binary. Automatic dependency processing
+        # records the glibc symbols actually referenced (≤ 2.36 with the
+        # Debian 12 build); the dlopen()ed GUI libraries are declared as
+        # Recommends under both the Fedora and openSUSE package names, so the
+        # same RPM installs on Fedora, RHEL and openSUSE.
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          topdir="$PWD/rpmbuild"
+          mkdir -p "$topdir/BUILD" "$topdir/RPMS" "$topdir/SOURCES" "$topdir/SPECS" "$topdir/SRPMS"
+          cp "target/${{ matrix.target }}/release/rustytrade" "$topdir/SOURCES/"
+          cat > "$topdir/SPECS/rustytrade.spec" <<EOF
+          Name:           rustytrade
+          Version:        ${version}
+          Release:        1%{?dist}
+          Summary:        Spreadsheet-style market quote viewer (Rune UI, Yahoo Finance data)
+          License:        MIT
+          URL:            https://github.com/hgomez/RustyTrade
+          Source0:        rustytrade
+          ExclusiveArch:  ${{ matrix.rpm_arch }}
+          Recommends:     libxkbcommon, libxkbcommon-x11-0, libwayland-client, libwayland-cursor, libwayland-client0, libwayland-cursor0
+
+          %description
+          RustyTrade is a spreadsheet-style market quote viewer built with the
+          Rune UI framework, plotting live Yahoo Finance quotes, charts and news.
+
+          %prep
+
+          %build
+          # The binaries are prebuilt by the release workflow (see this repo's
+          # .github/workflows/release.yml); this spec only packages them.
+
+          %install
+          install -D -m 755 %{SOURCE0} %{buildroot}%{_bindir}/rustytrade
+
+          %files
+          %{_bindir}/rustytrade
+          EOF
+          rpmbuild -bb --define "_topdir $topdir" --target ${{ matrix.rpm_arch }} \
+            "$topdir/SPECS/rustytrade.spec"
+          cp "$topdir/RPMS/${{ matrix.rpm_arch }}/rustytrade-${version}-1.${{ matrix.rpm_arch }}.rpm" dist/
+
+      - name: Checksums
+        shell: bash
+        run: |
+          cd dist
+          for f in *; do
+            case "$f" in *.sha256) ;; *) sha256sum "$f" > "$f.sha256" ;; esac
+          done
+          cat *.sha256
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (node24)
+        with:
+          name: rustytrade-${{ matrix.target }}
+          path: dist/
+          retention-days: 7
+
   release:
     name: Publish release
     runs-on: ubuntu-24.04
-    needs: [build]
+    needs: [build, build-linux]
     permissions:
       contents: write # create the release and upload assets
     steps:
