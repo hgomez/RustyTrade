@@ -109,9 +109,11 @@ jobs:
     # Debian 12 container: the binaries link against glibc 2.36, the oldest
     # baseline we support (Debian 12, Ubuntu 24.04+, RHEL 10, openSUSE Leap
     # 15.6+/Tumbleweed). The same job packages the binaries as .tar.gz, .deb
-    # and .rpm.
+    # and .rpm. Pinned by digest of the debian:12 manifest list (amd64 +
+    # arm64) so a moved tag cannot poison the release; bump deliberately with
+    # `skopeo inspect --raw docker://debian:12 | sha256sum`.
     runs-on: ${{ matrix.os }}
-    container: debian:12
+    container: debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 # debian:12, pinned 2026-12-02
     strategy:
       fail-fast: false
       matrix:
