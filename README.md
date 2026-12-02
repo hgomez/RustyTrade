@@ -29,11 +29,14 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   period (`YYYY-MM-DD` from/to, granularity chosen from the span).
 - **Price-action analyses**: an *Analysis* pull-down menu on each chart window, with one
   checkbox item per overlay — support/resistance levels (green below the price, red
-  above, from clustered swing pivots), a regression trend channel, and candlestick
-  patterns (hammer, shooting star, bullish/bearish engulfing) marked on the plot with
-  the latest ones listed and dated in a footer strip. Toggling an item applies it
-  immediately without closing the menu. When levels or the channel are on, the price
-  scale widens to the wick extremes so they always fit the plot.
+  above, from clustered swing pivots), a regression trend channel, candlestick patterns
+  (hammer, shooting star, bullish/bearish engulfing) marked on the plot with the latest
+  ones listed and dated in a footer strip, and chart patterns — reversal figures (head
+  and shoulders, double top/bottom) and continuation figures (ascending, descending and
+  symmetrical triangles, flags, pennants, cup and handle) drawn as outlines with their
+  neckline, also listed in the footer. Toggling an item applies it immediately without
+  closing the menu. When levels, the channel or figures are on, the price scale widens
+  to the wick extremes so they always fit the plot.
 - **Standalone chart runs** (debugging/snapshots): `cargo run -- --chart MSFT --snap
   chart.png` opens just that chart window.
 - **Crosshair inspection** (Yahoo/Google-Finance style): move the pointer over the plot

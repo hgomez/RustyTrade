@@ -585,3 +585,38 @@ results onto the plot's view box.
 - **Ephemeral toggles:** the menu items are window state only — not persisted
   to the state file (D-010/D-018 persist picker state because it changes what
   data is fetched; the overlays are a pure view of the same series).
+
+## D-021 — Chart-pattern figures: reversal and continuation detection
+
+**Decision:** the analysis family grows a second overlay, *Chart patterns*:
+geometric figures traced by the price, detected in `src/analysis.rs` next to
+the price-action heuristics (D-020) and drawn as outline polylines (plus a
+fainter secondary line for necklines and triangle boundaries).
+
+- **Reversal figures from swing pivots** (same fractal swings as D-020):
+  *double top / double bottom* — two consecutive swing highs (lows) within
+  `DOUBLE_EXTREME_TOLERANCE_PCT` (2 %) whose valley (rim) sits at least
+  `DOUBLE_VALLEY_DEPTH_PCT` (3 %) away; *head and shoulders / inverse* — three
+  consecutive swings with the middle clearing the shoulders' mean by 1 % and
+  the shoulders within 3 % of each other, the neckline running through the two
+  opposite extremes between them.
+- **Continuation figures from the close path:** *triangles* — the swing-high
+  and swing-low lines (first-to-last fit, three swings minimum) classified by
+  their total change: converging both = symmetrical, flat highs + rising lows
+  = ascending, falling highs + flat lows = descending (a line moving less
+  than `TRIANGLE_LINE_TOLERANCE_PCT`, 3 %, is "flat"); *flags / pennants* — a
+  pole (5–20 candles moving ≥ 5 %, anchored on its local extreme) followed by
+  a narrow consolidation (3–15 candles, range ≤ half the pole's move) that
+  converges (pennant) or drifts against the pole by less than a quarter of
+  the pole's slope (flag); *cup and handle* — a ≥ 5 % rounded slide and
+  recovery (12–80 candles, rims within 2 %, bottom in the middle half, falling
+  then rising) followed by a ≥ 1 % pullback within 10 candles.
+- **Overlap is allowed:** real charts legitimately match several figures at
+  once (a triangle's flat top is also a double top); each detector runs
+  independently and the footer merges the latest candlestick patterns and
+  figures, newest first, colour-coded bullish/bearish/neutral (triangles are
+  direction-neutral, drawn in the info colour).
+- **Extensibility:** the pattern joins `AnalysisToggles` as one more field,
+  one more checkbox item in the *Analysis* menu, one more branch in
+  `build_overlay`/`draw_overlay` — the canvas memo picks the change up
+  through the toggle struct in its key.
