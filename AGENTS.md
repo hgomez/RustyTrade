@@ -92,5 +92,9 @@ cargo run -- --snap target/rustytrade.png --tree   # headless render + element d
 
 ## Git
 
+- Every change goes through a dedicated branch and a pull request — never commit
+  directly to the default branch, even with prior agreement. Stacked PRs are fine when
+  a change builds on an unmerged one (base the PR on the unmerged branch; GitHub
+  retargets it to the default branch after the base merges).
 - Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`), small and atomic; commit
-  messages in English. Never commit directly to the default branch without asking.
+  messages in English.
