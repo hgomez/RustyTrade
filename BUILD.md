@@ -51,7 +51,11 @@ staging tag (`build-amd64`/`build-arm64`), then the `publish` job merges the
 two digests into the final multi-arch manifest with
 `docker buildx imagetools create`. To build both architectures locally you
 would need `docker buildx` with QEMU binfmt — but the emulated Rust/LTO build
-takes an hour or more, so prefer the workflow.
+takes an hour or more, so prefer the workflow. To backfill an image for a
+tag whose release predates the workflow (no re-tag, no release re-run),
+dispatch the workflow from the Actions tab (or `gh workflow run docker.yml
+--field version=X.Y.Z`) with the version input; the build refuses to run if
+`src/`/`Cargo.toml`/`Cargo.lock` differ from the `vX.Y.Z` tag.
 
 Bumping the pinned base: re-pin both `FROM` lines to the new digest of the
 `debian:13-slim` manifest list (`skopeo inspect --raw
