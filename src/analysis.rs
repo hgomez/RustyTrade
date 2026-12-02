@@ -149,6 +149,83 @@ fn cluster_mean(cluster: &[f64]) -> f64 {
     cluster.iter().sum::<f64>() / cluster.len() as f64
 }
 
+// --- Fibonacci retracements ---------------------------------------------------
+
+/// The retracement ratios drawn between the dominant swing's extremes.
+pub const FIB_RATIOS: [f64; 3] = [0.382, 0.5, 0.618];
+
+/// A Fibonacci retracement grid over the series' dominant swing: the span
+/// between the absolute lowest low and highest high (time-ordered, so the
+/// trend's direction is known). The ratios project where a correction
+/// against the trend may stall: for an upswing they sit below the high, for
+/// a downswing above the low.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FibRetracement {
+    /// Candle index and price of the swing low.
+    pub low: (usize, f64),
+    /// Candle index and price of the swing high.
+    pub high: (usize, f64),
+    /// `true` when the swing moved up (the high came after the low).
+    pub up: bool,
+}
+
+impl FibRetracement {
+    /// The retracement level for `ratio`: `ratio` of the swing's range
+    /// measured back from the swing's end extreme.
+    pub fn level(&self, ratio: f64) -> f64 {
+        let (low, high) = (self.low.1, self.high.1);
+        if self.up {
+            high - ratio * (high - low)
+        } else {
+            low + ratio * (high - low)
+        }
+    }
+
+    /// The `(ratio, level)` pairs in [`FIB_RATIOS`] order.
+    pub fn levels(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        FIB_RATIOS.iter().map(|&ratio| (ratio, self.level(ratio)))
+    }
+}
+
+/// The dominant swing's Fibonacci retracement grid, or `None` on a flat or
+/// single-candle series (no measurable range).
+pub fn fib_retracement(candles: &[Candle]) -> Option<FibRetracement> {
+    let (low_i, low) = candles
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.low.total_cmp(&b.1.low))?;
+    let (high_i, high) = candles
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.high.total_cmp(&b.1.high))?;
+    if high.low <= low.low || high.high <= low.high || low_i == high_i {
+        return None;
+    }
+    Some(FibRetracement {
+        low: (low_i, low.low),
+        high: (high_i, high.high),
+        up: high_i > low_i,
+    })
+}
+
+// --- Volume ------------------------------------------------------------------
+
+/// Per-candle volume relative to the series' mean volume (1.0 = an average
+/// sample, 2.0 twice the average). All zeros when the series carries no
+/// volume (indices, currencies) or every sample is below a thousandth of the
+/// mean.
+pub fn relative_volumes(candles: &[Candle]) -> Vec<f64> {
+    let n = candles.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mean = candles.iter().map(|c| c.volume).sum::<f64>() / n as f64;
+    if mean < 1e-3 {
+        return vec![0.0; n];
+    }
+    candles.iter().map(|c| c.volume / mean).collect()
+}
+
 /// A linear-regression trend channel over the close series: a mid line (the
 /// least-squares fit) with upper and lower rails at the extreme residuals of
 /// the closes from that line. `None` when fewer than two closes.
@@ -1099,6 +1176,7 @@ mod tests {
             high,
             low,
             close,
+            volume: 0.0,
         }
     }
 
@@ -1397,6 +1475,66 @@ mod tests {
         // Warm-up holes: undefined values never cross.
         let hole = vec![None, Some(1.0), Some(1.0), Some(1.0)];
         assert!(ma_crosses(&hole, &slow).is_empty());
+    }
+
+    #[test]
+    fn fib_retracement_projects_the_ratios_on_the_dominant_swing() {
+        // Uptrend: low 90 at index 1, high 110 at index 4.
+        let candles = path(&[95.0, 90.0, 100.0, 105.0, 110.0, 106.0]);
+        let fib = fib_retracement(&candles).expect("an upswing");
+        assert_eq!(fib.low, (1, 90.0));
+        assert_eq!(fib.high, (4, 110.0));
+        assert!(fib.up);
+        let levels: Vec<(f64, f64)> = fib.levels().collect();
+        let range = 20.0;
+        assert!((levels[0].1 - (110.0 - 0.382 * range)).abs() < 1e-9);
+        assert!(
+            (levels[1].1 - 100.0).abs() < 1e-9,
+            "the 50 % level mid-swing"
+        );
+        assert!((levels[2].1 - (110.0 - 0.618 * range)).abs() < 1e-9);
+
+        // Downtrend: high first, the levels sit above the low.
+        let candles = path(&[110.0, 105.0, 100.0, 95.0, 90.0, 94.0]);
+        let fib = fib_retracement(&candles).expect("a downswing");
+        assert!(!fib.up);
+        assert!(fib.level(0.5) > fib.low.1, "a correction rebounds upwards");
+        assert_eq!(fib.level(0.5), (fib.high.1 + fib.low.1) / 2.0);
+    }
+
+    #[test]
+    fn fib_retracement_needs_a_measurable_range() {
+        assert_eq!(fib_retracement(&path(&[])), None);
+        assert_eq!(
+            fib_retracement(&path(&[100.0])),
+            None,
+            "one candle: no swing"
+        );
+        // A flat series: low and high on the same candle.
+        assert_eq!(fib_retracement(&path(&[100.0, 100.0, 100.0])), None);
+    }
+
+    #[test]
+    fn relative_volumes_normalize_to_the_mean() {
+        let mut candles: Vec<Candle> = (0..4)
+            .map(|_| candle(0, 100.0, 100.0, 100.0, 100.0))
+            .collect();
+        for (c, v) in candles.iter_mut().zip([500.0, 1_000.0, 1_500.0, 2_000.0]) {
+            c.volume = v;
+        }
+        let rel = relative_volumes(&candles);
+        assert_eq!(
+            rel,
+            vec![0.4, 0.8, 1.2, 1.6],
+            "normalized to the 1 250 mean"
+        );
+
+        // No volume at all: all zeros (no division by zero).
+        let candles: Vec<Candle> = (0..3)
+            .map(|_| candle(0, 100.0, 100.0, 100.0, 100.0))
+            .collect();
+        assert_eq!(relative_volumes(&candles), vec![0.0; 3]);
+        assert_eq!(relative_volumes(&[]), Vec::<f64>::new());
     }
 
     #[test]

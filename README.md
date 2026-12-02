@@ -35,8 +35,17 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   and shoulders, double top/bottom) and continuation figures (ascending, descending and
   symmetrical triangles, flags, pennants, cup and handle) drawn as outlines with their
   neckline, also listed in the footer. Toggling an item applies it immediately without
-  closing the menu. When levels, the channel or figures are on, the price scale widens
-  to the wick extremes so they always fit the plot.
+  closing the menu. When levels, the channel, figures or the Fibonacci grid are on,
+  the price scale widens to the wick extremes so they always fit the plot.
+- **Volume histogram** (D-023): traded volume per candle as a bar chart at the bottom
+  of the plot (green on an up close, red on a down close, scaled to the series'
+  maximum), to gauge how much conviction backs a move; the footer shows the latest
+  candle's volume relative to the series' average (`Vol ×2.3`). Series without volume
+  data (indices, currencies) draw no bars.
+- **Fibonacci retracements** (D-023): the 38.2 %, 50 % and 61.8 % ratios projected
+  between the series' dominant swing (absolute low ↔ high, time-ordered so the trend
+  direction is known), drawn as horizontal lines over the plot; the footer shows
+  their prices.
 - **Mathematical indicators** (D-022), in the same menu: moving averages (SMA 20/50/200
   + EMA 12/26, with golden/death cross markers on the SMA 50 × SMA 200 crossovers),
   Bollinger bands (20, ±2σ, envelope filled), Ichimoku Kinko Hyo (Tenkan, Kijun, cloud
@@ -193,7 +202,7 @@ cargo fmt --check
 | `src/quotes.rs` | Yahoo Finance fetch (quotes + candle series) and parsing, unit tests |
 | `src/sheet.rs` | The `rune_kit::Table` spreadsheet view |
 | `src/chart.rs` | The chart screen (canvas line chart, range picker, custom period) |
-| `src/analysis.rs` | Price-action analysis: swing pivots, support/resistance levels, regression channel, candlestick patterns (pure functions, unit tested) |
+| `src/analysis.rs` | Price-action analysis: swing pivots, support/resistance levels, regression channel, candlestick patterns, chart figures, Fibonacci retracements, relative volumes (pure functions, unit tested) |
 | `src/time.rs` | UTC date helpers (epoch ↔ `YYYY-MM-DD`, no date crate) |
 | `docs/DECISIONS.md` | Architecture decision records |
 | `AGENTS.md` | Conventions for coding agents working on this repo |

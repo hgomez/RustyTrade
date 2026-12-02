@@ -164,6 +164,7 @@ struct QuoteSeries {
     high: Option<Vec<Option<f64>>>,
     low: Option<Vec<Option<f64>>>,
     close: Option<Vec<Option<f64>>>,
+    volume: Option<Vec<Option<f64>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -258,7 +259,7 @@ fn fetch_chart_payload(symbol: &str, range: &Range) -> Result<ChartResponse, Str
 
 /// Parses a decoded chart payload into an OHLC series (points without a close are
 /// dropped; a missing open/high/low mirrors the close so the close scale stays exact
-/// and patterns simply see a doji).
+/// and patterns simply see a doji; a missing volume reads 0, as on indices).
 fn parse_candles(data: &ChartResponse, requested: &str) -> Result<Vec<Candle>, String> {
     if let Some(error) = &data.chart.error {
         return Err(format!(
@@ -285,6 +286,7 @@ fn parse_candles(data: &ChartResponse, requested: &str) -> Result<Vec<Candle>, S
     let opens = quote_series.and_then(|q| q.open.as_ref());
     let highs = quote_series.and_then(|q| q.high.as_ref());
     let lows = quote_series.and_then(|q| q.low.as_ref());
+    let volumes = quote_series.and_then(|q| q.volume.as_ref());
     let field = |series: Option<&Vec<Option<f64>>>, index: usize| {
         series.and_then(|s| s.get(index)).and_then(|v| *v)
     };
@@ -297,12 +299,14 @@ fn parse_candles(data: &ChartResponse, requested: &str) -> Result<Vec<Candle>, S
             let open = field(opens, index).unwrap_or(close);
             let high = field(highs, index).unwrap_or(close);
             let low = field(lows, index).unwrap_or(close);
+            let volume = field(volumes, index).unwrap_or(0.0);
             Some(Candle {
                 time,
                 open,
                 high,
                 low,
                 close,
+                volume,
             })
         })
         .collect();
@@ -523,21 +527,24 @@ mod tests {
                     open: 100.0,
                     high: 100.0,
                     low: 100.0,
-                    close: 100.0
+                    close: 100.0,
+                    volume: 0.0
                 },
                 Candle {
                     time: 300,
                     open: 102.5,
                     high: 102.5,
                     low: 102.5,
-                    close: 102.5
+                    close: 102.5,
+                    volume: 0.0
                 },
                 Candle {
                     time: 400,
                     open: 101.0,
                     high: 101.0,
                     low: 101.0,
-                    close: 101.0
+                    close: 101.0,
+                    volume: 0.0
                 },
             ]
         );
@@ -570,7 +577,8 @@ mod tests {
                     open: 99.0,
                     high: 101.0,
                     low: 98.0,
-                    close: 100.0
+                    close: 100.0,
+                    volume: 0.0
                 },
                 // Null open mirrors the close (a doji for the pattern reader).
                 Candle {
@@ -578,17 +586,46 @@ mod tests {
                     open: 102.5,
                     high: 103.0,
                     low: 100.0,
-                    close: 102.5
+                    close: 102.5,
+                    volume: 0.0
                 },
                 Candle {
                     time: 300,
                     open: 102.0,
                     high: 101.0,
                     low: 101.0,
-                    close: 101.0
+                    close: 101.0,
+                    volume: 0.0
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_the_volume_series_defaulting_to_zero() {
+        let json = r#"{
+            "chart": {
+                "result": [{
+                    "meta": { "symbol": "AAPL" },
+                    "timestamp": [100, 200, 300],
+                    "indicators": { "quote": [{
+                        "close": [100.0, 101.0, 102.0],
+                        "volume": [1000, null, 3000]
+                    }] }
+                }],
+                "error": null
+            }
+        }"#;
+        let data: ChartResponse = serde_json::from_str(json).expect("fixture");
+        let candles = parse_candles(&data, "AAPL").expect("series");
+        assert_eq!(candles[0].volume, 1_000.0);
+        assert_eq!(candles[1].volume, 0.0, "a null volume reads 0");
+        assert_eq!(candles[2].volume, 3_000.0);
+
+        // A series with no volume field at all (indices, currencies) reads 0.
+        let data: ChartResponse = serde_json::from_str(SERIES).expect("fixture");
+        let candles = parse_candles(&data, "AAPL").expect("series");
+        assert!(candles.iter().all(|c| c.volume == 0.0));
     }
 
     #[test]

@@ -54,9 +54,11 @@ impl Range {
 
 /// One OHLC sample of a series. The close drives the line chart; the open,
 /// high and low feed the price-action analysis (candlestick patterns, the
-/// support/resistance and channel overlay). Yahoo omits or nulls some fields
-/// on thin series; the parser then mirrors the close into the missing ones,
-/// which degrades patterns to "no pattern" without skewing the close scale.
+/// support/resistance and channel overlay). `volume` is the traded share/
+/// contract count of the sample (0 when the source reports none, e.g. for
+/// indices). Yahoo omits or nulls some fields on thin series; the parser
+/// then mirrors the close into the missing ones, which degrades patterns to
+/// "no pattern" without skewing the close scale.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candle {
     pub time: i64,
@@ -64,6 +66,7 @@ pub struct Candle {
     pub high: f64,
     pub low: f64,
     pub close: f64,
+    pub volume: f64,
 }
 
 /// A parsed quote for one symbol.
