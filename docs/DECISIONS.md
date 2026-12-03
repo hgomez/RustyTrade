@@ -972,10 +972,14 @@ panes' sub-states):
    state type, with a detached fallback state absorbing events for panes
    closed mid-interaction. The chart window registry is gone; the standalone
    `--chart` window keeps its own identity-project view.
-3. **Layout modes per window**: `tabs` (A), `tiled` (B, a `SplitPane` tree),
-   `split` (C, columns of tab strips) — a per-panel setting persisted in the
-   workspace, defaults from the config file; switching mode re-arranges the
-   open panes without closing them.
+3. **Layout modes per window** (done): `tabs` (A), `tiled` (B, an even
+   `SplitPane` tree alternating the axis by depth) and `split` (C, panes dealt
+   round-robin into two columns of tab strips). A per-panel setting: the config
+   file's `layout:` key sets the default for new panels; the app menu
+   (Pane layout: Tabs/Tiled/Split) switches a panel at runtime; the primary
+   persists it in `Workspace.layout`, a secondary in its `quotes[]` entry.
+   Switching mode re-arranges the open panes without closing them; split
+   columns keep their own shown pane.
 
 **Consequences.** One window per workspace again; the close-and-wait machinery
 of workspace switches shrinks to charts-while-they-are-windows and secondary

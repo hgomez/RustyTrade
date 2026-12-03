@@ -97,6 +97,11 @@ from [Yahoo Finance](https://finance.yahoo.com/).
     list in place. Descriptor-backed lists save their file immediately; the
     built-in watchlist's name persists in the workspace; untitled lists are
     session-only.
+  - **Pane layouts per panel** (D-031): the pane area arranges the chart/news
+    panes as **Tabs** (one visible), **Tiled** (all visible in an even split
+    tree) or **Split** (two columns of tab strips) — switched from the `≡` menu
+    per panel, persisted in the workspace, with `layout:` in the config file as
+    the default for new panels. Switching keeps the open panes.
   - **Named workspaces**: the `≡` menu lists *Open workspace: {name}* and *Delete
     workspace: {name}* items plus *Save workspace as…*. Switching snapshots the
     current panels, closes every chart/news/panel window, then restores the target

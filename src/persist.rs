@@ -138,6 +138,9 @@ pub struct SavedQuote {
     /// The panel's open lists (descriptor paths, in tab order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lists: Vec<String>,
+    /// The panel's pane layout (`tabs`/`tiled`/`split`; absent: the config's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
 }
 
 /// One workspace: the panels and context a named layout remembers. The fields are
@@ -165,6 +168,9 @@ pub struct Workspace {
     /// The built-in watchlist's display name (absent: "Watchlist").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchlist_name: Option<String>,
+    /// The primary panel's pane layout (`tabs`/`tiled`/`split`; absent: config).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
 }
 
 /// The name of the workspace pre-existing state files migrate into.
@@ -213,6 +219,7 @@ impl Workspace {
             news: Vec::new(),
             quotes: Vec::new(),
             watchlist_name: None,
+            layout: None,
         }
     }
 }
@@ -459,6 +466,27 @@ pub fn set_open_lists(paths: &[String]) -> Result<(), String> {
     set_open_lists_at(&path(), paths)
 }
 
+/// Saves the primary panel's pane layout.
+pub fn set_layout(layout: &str) -> Result<(), String> {
+    set_layout_at(&path(), layout)
+}
+
+/// The load-modify-write body of [`set_layout`], split out for unit tests.
+fn set_layout_at(path: &Path, layout: &str) -> Result<(), String> {
+    modify_on(path, |workspace| {
+        workspace.layout = Some(layout.to_string());
+    })
+}
+
+/// Saves a secondary panel's pane layout.
+pub fn set_quote_layout(id: &str, layout: &str) -> Result<(), String> {
+    modify_on(&path(), |workspace| {
+        if let Some(panel) = workspace.quotes.iter_mut().find(|panel| panel.id == id) {
+            panel.layout = Some(layout.to_string());
+        }
+    })
+}
+
 /// Saves the built-in watchlist's display name.
 pub fn set_watchlist_name(name: &str) -> Result<(), String> {
     set_watchlist_name_at(&path(), name)
@@ -495,6 +523,7 @@ pub fn upsert_quote_panel(id: &str, window: WindowBox, lists: Vec<String>) -> Re
                 id: id.to_string(),
                 window,
                 lists,
+                layout: None,
             }),
         }
     })
@@ -590,6 +619,7 @@ mod tests {
                     watchlist: vec!["AAPL".into(), "^FCHI".into()],
                     watchlist_window: Some(box_at(10, 20)),
                     watchlist_name: Some("Long-term".into()),
+                    layout: Some("split".into()),
                     charts: vec![SavedChart {
                         symbol: "MSFT".into(),
                         window: box_at(30, 40),
@@ -611,6 +641,7 @@ mod tests {
                         id: "watch-2".into(),
                         window: box_at(90, 100),
                         lists: vec!["/tmp/extra.yaml".into()],
+                        layout: Some("tabs".into()),
                     }],
                 },
             )]),
