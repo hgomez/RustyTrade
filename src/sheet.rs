@@ -152,7 +152,7 @@ pub(crate) fn actions_cell<S: 'static>(
                 icon(&news::NEWS_ICON, 16.0)
                     .key(format!("news-{symbol}"))
                     .color(k.c.icon_muted)
-                    .on_press(move |_: &mut S| news::open_window(news_symbol.clone(), None)),
+                    .on_press(move |_: &mut S| news::open_window(news_symbol.clone(), None, true)),
             ),
     )
 }

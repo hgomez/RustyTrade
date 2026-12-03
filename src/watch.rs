@@ -342,9 +342,10 @@ pub fn open_chart(s: &mut State, symbol: String) {
     chart::open_window(symbol, s.handle.is_some(), None, None);
 }
 
-/// Opens a restored chart (geometry, range and overlays from the state file).
+/// Opens a restored chart (geometry, range and overlays from the state file)
+/// without taking the focus from the panel.
 fn open_restored_chart(s: &mut State, chart: persist::SavedChart) {
-    chart::open_window(
+    chart::open_window_inactive(
         chart.symbol,
         s.handle.is_some(),
         Some(chart.window),
@@ -899,7 +900,7 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
     if !s.pending_news.is_empty() {
         let pending = std::mem::take(&mut s.pending_news);
         for (symbol, window) in pending {
-            news::open_window(symbol, Some(window));
+            news::open_window(symbol, Some(window), false);
         }
         changed = true;
     }
@@ -1354,6 +1355,9 @@ fn app_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 /// `g` on the table: opens the chart of the keyboard cursor's row (the first
 /// selected row otherwise). No-op while a dialog or the tab rename editor holds
 /// the focus.
+/// `g` on the table: opens the chart of the keyboard cursor's row (the first
+/// selected row otherwise) without taking the focus — the keyboard flow stays in
+/// the panel.
 fn request_chart(s: &mut State) {
     if s.pending_removal.is_some()
         || s.new_chart_open
@@ -1363,12 +1367,17 @@ fn request_chart(s: &mut State) {
         return;
     }
     let list = s.active();
-    let symbol = list.table.cursor().or_else(|| list.table.selected().next());
+    let symbol = list
+        .table
+        .cursor()
+        .or_else(|| list.table.selected().next())
+        .map(str::to_string);
     let Some(symbol) = symbol else {
         return;
     };
-    if list.contains(symbol) {
-        open_chart(s, symbol.to_string());
+    if list.contains(&symbol) {
+        s.last_opened = Some(symbol.clone());
+        chart::open_window_inactive(symbol, s.handle.is_some(), None, None);
     }
 }
 

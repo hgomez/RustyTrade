@@ -78,6 +78,27 @@ pub fn open_window(
     placement: Option<persist::WindowBox>,
     restored: Option<Restored>,
 ) {
+    open_window_inner(symbol, live, placement, restored, true)
+}
+
+/// The workspace-restore variant: the window opens without taking keyboard focus
+/// from the panel the user is typing in.
+pub fn open_window_inactive(
+    symbol: String,
+    live: bool,
+    placement: Option<persist::WindowBox>,
+    restored: Option<Restored>,
+) {
+    open_window_inner(symbol, live, placement, restored, false)
+}
+
+fn open_window_inner(
+    symbol: String,
+    live: bool,
+    placement: Option<persist::WindowBox>,
+    restored: Option<Restored>,
+    focus: bool,
+) {
     let key = format!("chart-{symbol}");
     if with_charts(|charts| {
         charts
@@ -90,6 +111,9 @@ pub fn open_window(
         return;
     }
     let mut spec = rune::WindowSpec::from_app(&key, app_for(&symbol, live, restored.clone()));
+    if !focus {
+        spec = spec.inactive();
+    }
     if let Some(window) = placement
         && !window.is_unset()
     {
@@ -1501,7 +1525,7 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         .child(
             Button::new("News")
                 .on_press(|s: &mut ChartState| {
-                    crate::news::open_window(s.symbol.clone(), None);
+                    crate::news::open_window(s.symbol.clone(), None, true);
                 })
                 .build(k),
         )

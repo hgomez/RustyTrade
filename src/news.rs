@@ -296,7 +296,9 @@ fn app_for(symbol: &str, persist_state: bool) -> App<NewsState> {
 /// no-op (`open_window` skips an open key). When the window is not already open, the
 /// state file gains an entry — with the restored placement if one is given — so the
 /// window survives relaunches.
-pub fn open_window(symbol: String, placement: Option<persist::WindowBox>) {
+/// Opens the news window for a symbol; with `focus` the window takes keyboard
+/// focus (user-initiated opens; restored ones open without stealing it).
+pub fn open_window(symbol: String, placement: Option<persist::WindowBox>, focus: bool) {
     if with_open(|open| open.contains_key(&symbol)) {
         return; // already open; its own app keeps the state-file entry current
     }
@@ -304,6 +306,9 @@ pub fn open_window(symbol: String, placement: Option<persist::WindowBox>) {
     // No placement given: reuse the window's last saved one, if any.
     let placement = placement.or_else(|| persist::news_window(&symbol));
     let mut spec = rune::WindowSpec::from_app(&key, app_for(&symbol, true));
+    if !focus {
+        spec = spec.inactive();
+    }
     if let Some(window) = placement
         && !window.is_unset()
     {
