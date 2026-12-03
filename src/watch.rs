@@ -135,6 +135,9 @@ pub struct State {
     open_menu: bool,
     /// A tab rename in progress: `(list key, editor)`; committed on Enter.
     renaming: Option<(String, TextEdit)>,
+    /// The table is focused on the first poll (keyboard-first: arrows and `g` work
+    /// without a prior click).
+    table_focus_pending: bool,
     /// Which Market Watch panel this window is (the primary hosts the watchlist).
     panel: Panel,
     /// Chart windows restored from the state file, opened by the first `poll`.
@@ -206,6 +209,7 @@ impl State {
             pending_removal: None,
             open_menu: false,
             renaming: None,
+            table_focus_pending: true,
             panel: Panel::Primary,
             pending_charts: Vec::new(),
             pending_news: Vec::new(),
@@ -854,6 +858,24 @@ fn start_refresh(s: &mut State) {
     }
 }
 
+/// Keeps a keyboard cursor on the active list: selects the first row when the
+/// table has none, and re-seeds when the cursored symbol is gone (removed). This
+/// is what makes `g` and Delete work without a prior click.
+fn seed_cursor(s: &mut State) {
+    let list = s.active_mut();
+    if list.rows.is_empty() {
+        return;
+    }
+    let stale = match list.table.cursor() {
+        None => true,
+        Some(cursor) => !list.contains(cursor),
+    };
+    if stale {
+        let first = list.rows[0].symbol.clone();
+        list.table.select(first);
+    }
+}
+
 /// Runs at the start of every frame and on `wake_after` deadlines.
 fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
@@ -927,6 +949,14 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    // Keyboard-first: focus the table once (a click would otherwise be needed
+    // before the arrows reach it), and keep a cursor on the active list so `g`
+    // and Delete always have a row to act on.
+    if s.table_focus_pending {
+        s.table_focus_pending = false;
+        tx.focus("table", false);
+    }
+    seed_cursor(s);
     // The window moved or resized: save its placement after a quiet period.
     if let Some(changed_at) = s.window_at {
         let elapsed = changed_at.elapsed();
@@ -2859,6 +2889,94 @@ mod chart_key_tests {
             rt.state.last_opened.as_deref(),
             Some("AAPL"),
             "g plotted the selected row"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use rune::{Env, Key, Mods, Runtime};
+
+    #[test]
+    fn seed_cursor_selects_the_first_row_and_repairs_a_stale_cursor() {
+        let mut state = State::new(None);
+        seed_cursor(&mut state);
+        assert_eq!(
+            state.lists[0].table.cursor(),
+            Some("^FCHI"),
+            "the first row gains the cursor"
+        );
+
+        // An existing cursor is left alone.
+        state.lists[0].table.select("TSLA");
+        seed_cursor(&mut state);
+        assert_eq!(state.lists[0].table.cursor(), Some("TSLA"));
+
+        // A cursored symbol that was removed re-seeds on the first row.
+        state.lists[0].remove_symbol("TSLA");
+        seed_cursor(&mut state);
+        assert_eq!(
+            state.lists[0].table.cursor(),
+            Some("^FCHI"),
+            "the stale cursor is repaired"
+        );
+
+        // An empty list never gains a cursor.
+        let mut state = State::new(None);
+        state.lists[0].rows.clear();
+        seed_cursor(&mut state);
+        assert_eq!(state.lists[0].table.cursor(), None);
+    }
+
+    #[test]
+    fn the_first_poll_focuses_the_table_and_seeds_the_cursor() {
+        let mut state = State::new(None);
+        state.handle = None;
+        state.refresh_due = false; // keep the poll's fetch side out of this
+        state.refresh_due = false;
+        poll(&mut state, 0.0, &mut Tx::default());
+        assert!(
+            !state.table_focus_pending,
+            "the table focus request was made once"
+        );
+        assert_eq!(
+            state.lists[0].table.cursor(),
+            Some("^FCHI"),
+            "g and Delete have a row immediately"
+        );
+    }
+
+    #[test]
+    fn a_headless_window_renders_with_a_cursored_row_and_keys_reach_the_app() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll);
+        rt.on_key = Some(app_key);
+        rt.frame(0.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        // No click happened: the cursor is already on the first row.
+        let cursor = rt.state.lists[0]
+            .table
+            .cursor()
+            .expect("a cursor without a click")
+            .to_string();
+        // g on it opens the chart through the app-level key handler.
+        rt.key(KeyEvent {
+            key: Key::Text("g".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.last_opened.as_deref(),
+            Some(cursor.as_str()),
+            "g works without a prior click"
         );
     }
 }
