@@ -58,7 +58,12 @@ cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree   # head
 
 ## Project layout
 
-- `src/main.rs` — app state, view, scheduling, state tests.
+- `src/main.rs` — app state (the quote lists behind the window's tabs), icon toolbar
+  and tab strip, view, scheduling, state tests.
+- `src/lists.rs` — the `List` model behind each tab (name, descriptor path, rows,
+  per-list fetch state) with row sorting, descriptor save and unit tests.
+- `src/icons.rs` — house-style stroke glyphs for the toolbar (refresh, save, menu)
+  and the lists' tab icon.
 - `src/config.rs` — user-editable YAML config file (`config.yaml`: chart axis side,
   windowing backend, chart line, theme); defaults on missing/invalid input, unit
   tests over explicit paths.
@@ -73,15 +78,13 @@ cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree   # head
 - `src/yahoo.rs` — the Yahoo Finance implementation of `MarketProvider` (quotes +
   candle series via `v8/finance/chart`, symbol search and news via `v1/finance/search`)
   and parsing; fixtures-based unit tests.
-- `src/sheet.rs` — the `rune_kit::Table` view shared by the watchlist and quote sheets:
-  cells and the row-leading chart/news action glyphs.
-- `src/descriptor.rs` — YAML quote-sheet descriptor files (name + symbols); load/save
+- `src/sheet.rs` — the `rune_kit::Table` view of the active tab's rows: cells and the
+  row-leading chart/news action glyphs.
+- `src/descriptor.rs` — YAML quote-list descriptor files (name + symbols); load/save
   with unit tests.
-- `src/persist.rs` — YAML state file (watchlist + window geometries + open windows,
-  with each chart's saved range picker state); save/load with explicit-path internals
-  covered by unit tests.
-- `src/quote.rs` — quote-sheet windows backed by descriptor files (menu, table with
-  row-leading action glyphs, save).
+- `src/persist.rs` — YAML state file (watchlist + the window's geometry + the open
+  lists as descriptor paths + open chart/news windows, with each chart's saved range
+  picker state); save/load with explicit-path internals covered by unit tests.
 - `src/news.rs` — the shared `NEWS_ICON` newspaper glyph and per-symbol news windows
   with an in-app article reader.
 - `src/chart.rs` — the `CHART_ICON` line-chart glyph and the chart window app, one per

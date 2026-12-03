@@ -1,4 +1,4 @@
-//! The spreadsheet-style watchlist table built from `rune_kit::Table`.
+//! The quote-list table built from `rune_kit::Table` (the active tab's rows).
 
 use std::borrow::Cow;
 
@@ -14,12 +14,12 @@ pub fn table(s: &State, k: &Kit) -> El {
     // Table builders take `'static` closures, so the kit is cloned into them.
     let cell_k = k.clone();
     Table::new(
-        |s: &State| &s.table,
-        |s: &mut State| &mut s.table,
-        |s: &State| s.rows.len(),
-        |s: &State, i| Cow::Borrowed(s.rows[i].symbol.as_str()),
+        |s: &State| &s.lists[s.active].table,
+        |s: &mut State| &mut s.lists[s.active].table,
+        |s: &State| s.lists[s.active].rows.len(),
+        |s: &State, i| Cow::Borrowed(s.lists[s.active].rows[i].symbol.as_str()),
     )
-    .name("Watchlist")
+    .name(s.active().name.clone())
     .column(TableColumn::new("actions", "").width(56.0).min(48.0))
     .column(
         TableColumn::new("symbol", "Symbol")
@@ -74,20 +74,20 @@ pub fn table(s: &State, k: &Kit) -> El {
     )
     .cell(move |s: &State, i, col| {
         if col == "actions" {
-            let symbol = s.rows[i].symbol.clone();
+            let symbol = s.lists[s.active].rows[i].symbol.clone();
             let row_symbol = symbol.clone();
             actions_cell::<State>(&symbol, &cell_k, move |s: &mut State| {
                 crate::open_chart(s, row_symbol.clone())
             })
         } else {
-            cell(&s.rows[i], col, &cell_k)
+            cell(&s.lists[s.active].rows[i], col, &cell_k)
         }
     })
     .row(|s: &State, i, el| {
         // Secondary press on a row opens its context menu; a click opens the chart.
         // Rows are keyed by symbol inside the table; the opacity transition gives
         // them a soft entrance/exit when symbols are added or removed.
-        let symbol = s.rows[i].symbol.clone();
+        let symbol = s.lists[s.active].rows[i].symbol.clone();
         let chart_symbol = symbol.clone();
         el.transition(Transition::opacity())
             .transition_motion(
@@ -100,7 +100,7 @@ pub fn table(s: &State, k: &Kit) -> El {
             })
     })
     .on_open(|s: &mut State, symbol, _| crate::open_chart(s, symbol.to_string()))
-    .on_sort(|s: &mut State, col, dir, _| crate::sort_rows(s, col, dir))
+    .on_sort(|s: &mut State, col, dir, _| crate::sort_active_rows(s, col, dir))
     .zebra(true)
     .build(s, k)
     .grow(1.0)

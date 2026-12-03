@@ -64,7 +64,7 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   market data (quotes, charts, news) flows through a single `MarketProvider` trait
   (`src/provider.rs`); Yahoo Finance is the current implementation (`src/yahoo.rs`)
   and further sources can be added behind the same seam.
-- **Auto-refresh every 30 seconds**, with a manual *Refresh* button and a status line
+- **Auto-refresh every 30 seconds**, with a manual *Refresh* toolbar icon and a status line
   showing the last update time.
 - **Add and remove symbols**: type a ticker (e.g. `AAPL`, `^FCHI`, `BTC-EUR`) and press
   *Add* or Enter — the symbol is checked against Yahoo first, so a bogus code (e.g.
@@ -72,11 +72,21 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   too — type "microsoft" and pick `MSFT`). Each row starts with chart and newspaper
   glyphs that open the symbol's chart and news windows; right-click a row and choose
   *Remove*.
-- **Menu bar**: a File menu with *New chart…* (plot any symbol without adding it to the
-  watchlist), *New quote sheet*, *Open descriptor…*, and *Quit*; a View menu with
-  *Refresh now* (Rune's native menu bar is macOS-only, so the bar is drawn in-app).
-  `Ctrl+Q` quits and `Ctrl+R` refreshes (`Cmd+Q`/`Cmd+R` on macOS), from any watchlist
-  or chart window.
+- **One quote window with tabs** (D-027): every quote list is a tab of the same
+  window — the built-in watchlist first (permanent), plus any number of lists backed
+  by descriptor files or untitled session-only lists. A toolbar of icons replaces the
+  old menu bar: *New list* (`+`), *Open descriptor…* (folder), *New chart…* (line
+  chart), *Save list* (disk) and *Refresh now* (circular arrow), with a trailing *≡*
+  menu for *Refresh now*, *Save list*, *Save list as…*, *Close list* and *Quit*.
+  The add-symbol input targets the active tab; every list refreshes every 30 s; a
+  dirty list shows a `•` on its tab. `Ctrl+S` saves the active list's descriptor,
+  `Ctrl+Shift+S` saves it under a new name, `Ctrl+W` closes its tab (never the
+  watchlist), `Ctrl+R` refreshes, `Ctrl+Q` quits (`Cmd` on macOS).
+- **Descriptor-backed lists**: a descriptor is a named YAML file with a list of
+  symbols (`name:`, `symbols:`). Open one with the toolbar's folder icon (XDG portal
+  file chooser) or start an untitled list with the `+` icon and save it to a
+  descriptor with the disk icon (asking where the first time). Open lists are saved
+  to the session state and reopen as tabs at launch.
 - **Configurable chart axis**: the price axis sits on the left by default; set
   `chart_y_axis: right` in the config file (see below) to move it to the right.
 - **Persistent chart ranges**: each chart window remembers its selected range (and
@@ -90,18 +100,9 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   button when you want the original page. The list refreshes on open, on demand, and
   every five minutes. Open news windows are saved to the session state (with their
   position where the platform reports one) and reopen at launch.
-- **Quote-sheet windows backed by descriptor files**: a descriptor is a named YAML file
-  with a list of symbols (`name:`, `symbols:`). Open one from *File → Open descriptor…*
-  (XDG portal file chooser) or start an untitled one with *File → New quote sheet*;
-  each sheet is its own window with the same sortable table and 30 s refresh as the
-  watchlist, plus *File → Save descriptor* (`Ctrl+S`), *Save as…* (`Ctrl+Shift+S`)
-  and *Close window* (`Ctrl+W`). Each row starts with chart and newspaper glyphs that
-  open the symbol's chart and news windows; clicking a row opens the symbol's chart;
-  right-click removes the symbol (marking the sheet unsaved). Open sheets are saved
-  to the session state and reopen at launch.
-- **Persistent session state**: the watchlist, the watchlist window's position and the
-  open chart windows (with their positions) are saved automatically to a YAML state
-  file and restored at launch. The file lives at
+- **Persistent session state**: the watchlist, the watchlist window's position, the
+  open quote lists (as tabs) and the open chart windows (with their positions) are
+  saved automatically to a YAML state file and restored at launch. The file lives at
   `$XDG_CONFIG_HOME/rustytrade/state.yaml` (or `$HOME/.config/rustytrade/state.yaml`,
   overridable with `RUSTYTRADE_STATE`). On Wayland, compositors own window positions,
   so which windows were open is restored but positions are not.
@@ -252,12 +253,22 @@ cargo fmt --check
 
 | Path | Purpose |
 | --- | --- |
-| `src/main.rs` | App state, view, refresh scheduling (`poll`), tests |
-| `src/quotes.rs` | Yahoo Finance fetch (quotes + candle series) and parsing, unit tests |
-| `src/sheet.rs` | The `rune_kit::Table` spreadsheet view |
-| `src/chart.rs` | The chart screen (canvas line chart, range picker, custom period) |
-| `src/analysis.rs` | Price-action analysis: swing pivots, support/resistance levels, regression channel, candlestick patterns, chart figures, Fibonacci retracements, relative volumes (pure functions, unit tested) |
-| `src/time.rs` | UTC date helpers (epoch ↔ `YYYY-MM-DD`, no date crate) |
+| `src/main.rs` | App state (quote lists + tabs), toolbar, view, refresh scheduling (`poll`), tests |
+| `src/lists.rs` | The `List` model behind each tab (rows, descriptor save/load, sorting) |
+| `src/icons.rs` | House-style stroke glyphs for the toolbar and tab icons |
+| `src/config.rs` | User-editable YAML config file (`config.yaml`); defaults on invalid input |
+| `src/theme.rs` | Window appearance (`auto`/`light`/`dark`/`transparent`) and `-theme` override |
+| `src/provider.rs` | The `MarketProvider` trait and domain types (`Quote`, `Candle`, …) |
+| `src/yahoo.rs` | Yahoo Finance implementation of `MarketProvider`, parsing + fixtures tests |
+| `src/sheet.rs` | The `rune_kit::Table` spreadsheet view (the active tab's rows) |
+| `src/descriptor.rs` | YAML quote-list descriptor files (name + symbols); load/save |
+| `src/persist.rs` | YAML state file (watchlist, open lists, chart/news windows); save/load |
+| `src/news.rs` | Per-symbol news windows with an in-app article reader |
+| `src/chart.rs` | The chart window app (`--chart SYMBOL` runs it standalone) with the price-action overlays |
+| `src/analysis.rs` | Pure price-action, chart-pattern and indicator analysis over a candle series |
+| `src/time.rs` | UTC date helpers with round-trip tests |
+| `Dockerfile`, `.dockerignore` | The two-stage container build on a digest-pinned `debian:13-slim` (D-025) |
+| `.github/workflows/docker.yml` | Multi-arch (amd64/arm64) image build and GHCR publish |
 | `docs/DECISIONS.md` | Architecture decision records |
 | `AGENTS.md` | Conventions for coding agents working on this repo |
 

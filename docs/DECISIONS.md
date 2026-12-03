@@ -805,3 +805,56 @@ line:
   padding and the page, rows and panels keep their own translucent-on-page
   look. Composite transparency needs a compositor (on X11, a compositing
   window manager).
+
+## D-027 — One quote window with tabs: the watchlist and quote sheets merge
+
+**Date:** 2026-06 (approx.)
+
+**Context.** The app had two window kinds showing the same kind of content: the
+watchlist (one permanent window, symbols in the state file) and quote sheets
+(one window per descriptor file, each a separate Rune app with its own fetch
+cycle, menu bar and state-file entry). The duplication showed in the code
+(`quote.rs` mirrored `main.rs`'s fetch/sort/add/remove logic) and in the UX
+(many windows to place and restore, a text menu bar on each). Every mainstream
+trading platform (TradingView, TWS, thinkorswim, Yahoo Finance, MetaTrader,
+Bloomberg MON) models multiple watchlists as named lists switched by tabs or a
+selector inside one panel — never as separate windows.
+
+**Decision.**
+
+- **One window, one concept "quote list".** `src/main.rs`'s `State` holds
+  `lists: Vec<List>` + `active: usize`; `src/lists.rs` (new) defines `List`
+  (name, descriptor path, rows, per-list fetch generation/pending) and the row
+  model + sorting helpers both windows used to duplicate. The built-in
+  watchlist is `lists[0]` (tab key `watchlist`, never closable, symbols
+  persisted in the state file as before); further lists are descriptor-backed
+  (tab key = descriptor path, deduplicated on open) or untitled and
+  session-only until saved. `src/quote.rs` is deleted.
+- **An icon toolbar replaces the menu bars.** A `rune_kit::Toolbar` with
+  `IconButton`s — new list, open descriptor, new chart, save list, refresh —
+  and a trailing `≡` pull-down (`Menu`) for the remaining global actions
+  (refresh, save, save as, close list, quit). House-style stroke glyphs for
+  what rune-kit's set lacks live in `src/icons.rs` (`REFRESH_ICON`,
+  `SAVE_ICON`, `MENU_ICON`, `LIST_ICON`); the tab strip uses
+  `rune_kit::shell::TabStrip` (horizontal, one tab per list, `•` marks a dirty
+  list, close buttons on every tab but the watchlist's).
+- **One refresh cycle for every list.** `start_refresh` walks all lists; each
+  keeps its own `generation`/`pending` so late answers from an older cycle or
+  a closed list are dropped; the 30 s timer re-arms when the last fetch of the
+  cycle lands (total pending back to zero). The add-symbol input and row
+  context menu target the active tab; the *New chart…* dialog and the
+  suggestions dialog are unchanged (charts stay their own windows).
+- **Persistence stays format-compatible.** The state file's `sheets` entries
+  become "open lists" (just the descriptor path; the per-sheet `WindowBox`
+  geometry is dropped — old files still load, unknown keys ignored, and a test
+  pins that). `persist::set_open_lists(paths)` replaces the set on any
+  tab-open/close/save-as (single dirty flag for both the watchlist symbols and
+  the open-list set); the cross-app "sheet window closed" queue
+  (`note_sheet_closed`/`take_closed_sheets`) disappears with the sheets'
+  windows, and `on_quit` writes an authoritative full snapshot as before.
+
+**Consequences.** One window to place and restore; no more duplicated
+fetch/add/save logic between two state types; the sheet-per-descriptor window
+geometry is gone (tabs share the one window's geometry); Rune's multi-window
+machinery remains only for charts and news. The descriptor YAML format and the
+state file's `watchlist`/`charts`/`news` sections are unchanged.

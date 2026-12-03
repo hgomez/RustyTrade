@@ -1,8 +1,11 @@
 //! RustyTrade: a simple spreadsheet-style market quote viewer.
 //!
-//! A `rune_kit::Table` shows one row per watched symbol, refreshed from Yahoo Finance
-//! every 30 seconds. Fetches run on background threads and land back on the UI thread
-//! through `AppHandle::update`; a `Tx::wake_after` timer re-arms the next refresh.
+//! One window holds every quote list as tabs: the built-in watchlist (always the
+//! first tab) plus any number of descriptor-backed or untitled lists. A
+//! `rune_kit::Table` shows the active list's rows, refreshed from Yahoo Finance
+//! every 30 seconds. Fetches run on background threads and land back on the UI
+//! thread through `AppHandle::update`; a `Tx::wake_after` timer re-arms the next
+//! refresh. Clicking a row opens that symbol's chart window.
 
 #![forbid(unsafe_code)]
 
@@ -10,15 +13,20 @@ mod analysis;
 mod chart;
 mod config;
 mod descriptor;
+mod icons;
+mod lists;
 mod news;
 mod persist;
 mod provider;
-mod quote;
 mod sheet;
 mod theme;
 mod time;
 mod yahoo;
 
+pub use lists::{Row, RowCell};
+
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rune::tok::type_;
@@ -27,13 +35,15 @@ use rune::{
     WindowGeometry, WindowHandle, WindowPlacement, col, row, text, text_input,
 };
 use rune_kit::{
-    Button, ButtonVariant, Dialog, Kit, Menu, MenuItem, Placement, SortDir, TableState,
-    context_menu, root,
+    Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement,
+    SortDir, TableState, Toolbar, context_menu, glyphs, root,
+    shell::{TabItem, TabOrientation, TabStrip},
 };
 
-use std::collections::HashMap;
+use crate::icons::{MENU_ICON, REFRESH_ICON, SAVE_ICON};
+use crate::lists::{List, slug, sort_row_list};
 
-/// How often the watchlist refreshes itself.
+/// How often the quote lists refresh themselves.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Placement updates coalesce for this long before hitting the state file.
@@ -44,73 +54,37 @@ const DEFAULT_WATCHLIST: [&str; 8] = [
     "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "TSLA", "^FCHI", "BTC-EUR",
 ];
 
-/// The cell content of one watchlist row.
-pub enum RowCell {
-    /// Request in flight; the previous quote, if any, stays on screen.
-    Loading,
-    Ready(provider::Quote),
-    Error(String),
-}
-
-/// The app's pull-down menus (Rune's native menu bar is macOS-only, so the menu bar is
-/// drawn in-app with the kit's `Menu`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuBar {
-    File,
-    View,
-}
-
-impl MenuBar {
-    fn label(self) -> &'static str {
-        match self {
-            MenuBar::File => "File",
-            MenuBar::View => "View",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            MenuBar::File => "menu-file",
-            MenuBar::View => "menu-view",
-        }
-    }
-
-    const ALL: [MenuBar; 2] = [MenuBar::File, MenuBar::View];
-}
-
-/// One watchlist row: the symbol plus its latest fetch outcome.
-pub struct Row {
-    pub symbol: String,
-    pub cell: RowCell,
-}
+/// The tab key of the built-in watchlist (the first, never-closable tab).
+const WATCHLIST_KEY: &str = "watchlist";
 
 pub struct State {
-    rows: Vec<Row>,
-    table: TableState,
+    /// One quote list per tab; `lists[0]` is the built-in watchlist.
+    lists: Vec<List>,
+    /// The active tab (shown in the table and targeted by the add-symbol input).
+    active: usize,
     input: TextEdit,
-    /// Outstanding fetches for the current generation.
-    pending: usize,
-    /// Bumped on every refresh so late answers from an older cycle are dropped.
-    generation: u64,
     /// When the current refresh cycle started (`None` until the first one).
     last_refresh: Option<Instant>,
     /// Wall-clock time of the last completed refresh, formatted once (stable across
     /// view rebuilds: a clock-derived view text would trip Rune's live-only heuristic).
     last_update_text: Option<String>,
-    /// Set by the Add/Refresh buttons; `poll` picks it up on the next frame.
+    /// Set by the Add button, the refresh icon or Ctrl+R; `poll` picks it up.
     refresh_due: bool,
     /// Right-clicked row: `(symbol, pointer)` while the context menu is open.
     menu: Option<(String, PointerPress)>,
-    /// Which pull-down menu of the in-app menu bar is open (`None`: none).
-    open_menu: Option<MenuBar>,
+    /// Whether the app menu (the toolbar's trailing pull-down) is open.
+    open_menu: bool,
     /// One chart window per symbol: `chart-{symbol}` → its window handle.
     pub charts: HashMap<String, WindowHandle>,
-    /// One quote-sheet window per descriptor: `sheet-{path-or-id}` → its handle.
-    sheets: HashMap<String, WindowHandle>,
-    /// Quote-sheet windows restored from the state file, opened by the first `poll`.
-    pending_sheets: Vec<(std::path::PathBuf, persist::WindowBox)>,
-    /// Counter for unique untitled quote-sheet window keys.
-    untitled_sheets: u64,
+    /// Chart windows restored from the state file, opened by the first `poll`.
+    pending_charts: Vec<persist::SavedChart>,
+    /// News windows restored from the state file, opened by the first `poll`.
+    pending_news: Vec<(String, persist::WindowBox)>,
+    /// Descriptor paths restored from the state file, opened as tabs by the first
+    /// `poll` (the watchlist tab exists from the start).
+    pending_lists: Vec<PathBuf>,
+    /// Counter for unique untitled list tab keys.
+    untitled_lists: u64,
     /// The *New chart…* dialog: open, with its input and validation error.
     new_chart_open: bool,
     new_chart_input: TextEdit,
@@ -125,13 +99,9 @@ pub struct State {
     suggestions_query: String,
     /// Bumped per label search so stale answers are dropped.
     suggestion_seq: u64,
-    /// Chart windows restored from the state file, opened by the first `poll`.
-    pending_charts: Vec<persist::SavedChart>,
-    /// News windows restored from the state file, opened by the first `poll`.
-    pending_news: Vec<(String, persist::WindowBox)>,
-    /// A symbol was added or removed and the watchlist needs saving.
-    watchlist_dirty: bool,
-    /// The watchlist window's latest placement, awaiting the save debounce.
+    /// A list's membership or the open-tab set changed: the state file needs saving.
+    lists_dirty: bool,
+    /// The window's latest placement, awaiting the save debounce.
     window_box: Option<persist::WindowBox>,
     /// When the placement last changed (drives the save debounce).
     window_at: Option<Instant>,
@@ -145,73 +115,84 @@ pub struct State {
 
 impl State {
     fn new(handle: Option<AppHandle<State>>) -> State {
-        let rows: Vec<Row> = DEFAULT_WATCHLIST
-            .iter()
-            .map(|symbol| Row {
-                symbol: (*symbol).to_string(),
-                cell: RowCell::Loading,
-            })
-            .collect();
         let mut table = TableState::new();
         table.set_sort("symbol", SortDir::Ascending);
         let mut state = State {
-            rows,
-            table,
+            lists: vec![List::watchlist(
+                DEFAULT_WATCHLIST.iter().map(|s| s.to_string()).collect(),
+            )],
+            active: 0,
             input: TextEdit::new(""),
-            pending: 0,
-            generation: 0,
             last_refresh: None,
             last_update_text: None,
             refresh_due: true, // the first poll starts the initial fetch
             menu: None,
-            open_menu: None,
+            open_menu: false,
             charts: HashMap::new(),
-            sheets: HashMap::new(),
-            pending_sheets: Vec::new(),
-            untitled_sheets: 0,
+            pending_charts: Vec::new(),
+            pending_news: Vec::new(),
+            pending_lists: Vec::new(),
+            untitled_lists: 0,
+            new_chart_open: false,
+            new_chart_input: TextEdit::new(""),
+            new_chart_error: None,
             verifying: Vec::new(),
             add_error: None,
             suggestions: None,
             suggestions_query: String::new(),
             suggestion_seq: 0,
-            new_chart_open: false,
-            new_chart_input: TextEdit::new(""),
-            new_chart_error: None,
-            pending_charts: Vec::new(),
-            pending_news: Vec::new(),
-            watchlist_dirty: false,
+            lists_dirty: false,
             window_box: None,
             window_at: None,
             save_error: None,
             last_opened: None,
             handle,
         };
-        sort_rows(&mut state, "symbol", SortDir::Ascending);
+        state.lists[0].table.set_sort("symbol", SortDir::Ascending);
         state
     }
 
-    /// Restores the state file's watchlist and queues its chart windows (opened by the
-    /// first `poll`, once the app is running). `None`: no state file yet, so the
-    /// default watchlist applies.
+    /// The active list (the tab the table shows and the add-symbol input targets).
+    pub fn active(&self) -> &List {
+        &self.lists[self.active]
+    }
+
+    fn active_mut(&mut self) -> &mut List {
+        let active = self.active;
+        &mut self.lists[active]
+    }
+
+    fn active_key(&self) -> String {
+        self.lists[self.active].key.clone()
+    }
+
+    fn list_index(&self, key: &str) -> Option<usize> {
+        self.lists.iter().position(|l| l.key == key)
+    }
+
+    fn list_mut_by_key(&mut self, key: &str) -> Option<&mut List> {
+        self.list_index(key).map(|i| &mut self.lists[i])
+    }
+
+    /// The total number of fetches still in flight across every list.
+    fn pending_total(&self) -> usize {
+        self.lists.iter().map(|l| l.pending).sum()
+    }
+
+    /// Restores the state file's watchlist and open lists, and queues its chart and
+    /// news windows (opened by the first `poll`, once the app is running). `None`: no
+    /// state file yet, so the default watchlist applies.
     fn from_saved(handle: Option<AppHandle<State>>, saved: Option<persist::SavedState>) -> State {
         let Some(saved) = saved else {
             return State::new(handle);
         };
         let mut state = State::new(handle);
-        state.rows = saved
-            .watchlist
-            .iter()
-            .map(|symbol| Row {
-                symbol: symbol.clone(),
-                cell: RowCell::Loading,
-            })
-            .collect();
-        sort_rows(&mut state, "symbol", SortDir::Ascending);
+        state.lists[0] = List::watchlist(saved.watchlist);
         state.pending_charts = saved.charts.clone();
-        state.pending_sheets = saved
+        state.pending_lists = saved
             .sheets
             .iter()
-            .map(|sheet| (std::path::PathBuf::from(&sheet.path), sheet.window))
+            .map(|sheet| PathBuf::from(&sheet.path))
             .collect();
         state.pending_news = saved
             .news
@@ -219,18 +200,6 @@ impl State {
             .map(|news| (news.symbol.clone(), news.window))
             .collect();
         state
-    }
-}
-
-/// Opens a chart window that is not tied to a watchlist row or quote-sheet table: its
-/// own app tracks it, and the state file keeps it across launches (same as any chart).
-pub fn open_solo_chart(symbol: String) {
-    let key = format!("chart-{symbol}");
-    let spec = rune::WindowSpec::from_app(&key, chart::app_for(&symbol, true, None));
-    rune::open_window(spec);
-    if let Err(error) = persist::upsert_chart(&symbol, Some(persist::WindowBox::default()), 0, None)
-    {
-        eprintln!("rustytrade: {error}");
     }
 }
 
@@ -242,36 +211,31 @@ pub(crate) fn valid_symbol(symbol: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '^' | '-' | '.' | '=' | ':' | '_'))
 }
 
-/// The open-window key of a quote-sheet window.
-fn sheet_key(path: &Option<std::path::PathBuf>) -> String {
-    match path {
-        Some(path) => format!("sheet-{}", path.display()),
-        None => "sheet-untitled".to_string(),
-    }
+/// Opens a chart window for a symbol. One window per symbol: clicking a symbol whose
+/// window is already open brings it forward instead of duplicating it.
+pub fn open_chart(s: &mut State, symbol: String) {
+    open_chart_with(s, symbol, None, None);
 }
 
-/// Opens a quote-sheet window for a descriptor. One window per descriptor path: opening
-/// a path that is already open brings its window forward instead of duplicating it.
-fn open_quote_window(
+/// `placement`: geometry restored from the state file (`None`: record a fresh entry so
+/// the window is saved even before its placement arrives — Wayland never reports one).
+/// `restored`: the picker state saved with the previous session (`None`: a fresh
+/// window starts on 1D and resets any saved range).
+fn open_chart_with(
     s: &mut State,
-    path: Option<std::path::PathBuf>,
-    descriptor: descriptor::Descriptor,
-    load_error: Option<String>,
+    symbol: String,
     placement: Option<persist::WindowBox>,
+    restored: Option<(usize, Option<provider::Range>)>,
 ) {
-    let key = if path.is_some() {
-        sheet_key(&path)
-    } else {
-        s.untitled_sheets += 1;
-        format!("sheet-untitled-{}", s.untitled_sheets)
-    };
-    if let Some(window) = s.sheets.get(&key) {
+    s.last_opened = Some(symbol.clone());
+    let key = format!("chart-{symbol}");
+    if let Some(window) = s.charts.get(&key) {
         window.open();
         return;
     }
     let mut spec = rune::WindowSpec::from_app(
         &key,
-        quote::app_for(path.clone(), descriptor, load_error, s.handle.is_some()),
+        chart::app_for(&symbol, s.handle.is_some(), restored.clone()),
     );
     if let Some(window) = placement
         && !window.is_unset()
@@ -287,34 +251,16 @@ fn open_quote_window(
         }
     }
     let handle = rune::open_window(spec);
-    s.sheets.insert(key, handle);
-    if let (Some(path), true, Some(window)) = (&path, s.handle.is_some(), placement) {
-        s.save_error = persist::upsert_sheet(&path.to_string_lossy(), window).err();
-    }
-}
-
-/// Loads a descriptor and opens its quote-sheet window, restoring the geometry saved in
-/// the state file if any.
-fn open_descriptor(s: &mut State, path: std::path::PathBuf) {
-    let saved_window = persist::sheet_window(&path.to_string_lossy());
-    match descriptor::load(&path) {
-        Ok(descriptor) => {
-            open_quote_window(s, Some(path), descriptor, None, saved_window);
-        }
-        Err(error) => {
-            open_quote_window(
-                s,
-                Some(path),
-                descriptor::Descriptor::default(),
-                Some(error),
-                saved_window,
-            );
-        }
+    s.charts.insert(key, handle);
+    if s.handle.is_some() {
+        let record = placement.unwrap_or_default();
+        let (index, custom) = restored.unwrap_or((0, None));
+        s.save_error = persist::upsert_chart(&symbol, Some(record), index, custom).err();
     }
 }
 
 /// The *New chart…* dialog's action: validate the symbol and open its chart window
-/// (the chart lives on its own; the watchlist table is untouched).
+/// (the chart lives on its own; the quote lists are untouched).
 fn add_chart_from_dialog(s: &mut State) {
     let symbol = s.new_chart_input.text.trim().to_ascii_uppercase();
     if !valid_symbol(&symbol) {
@@ -351,7 +297,7 @@ fn add_chart_from_dialog(s: &mut State) {
     });
 }
 
-/// Adds the symbol from the input field and schedules a refresh.
+/// Adds the symbol from the input field to the active list and schedules a refresh.
 fn add_symbol(s: &mut State) {
     let text = s.input.text.trim().to_string();
     if text.is_empty() {
@@ -359,15 +305,13 @@ fn add_symbol(s: &mut State) {
     }
     let symbol = text.to_ascii_uppercase();
     if valid_symbol(&symbol) {
-        if s.rows.iter().any(|r| r.symbol == symbol) {
+        if s.active().contains(&symbol) {
             return;
         }
         s.input = TextEdit::new("");
         if s.handle.is_none() {
             // Headless tests: add immediately, no network verification.
-            push_row(s, symbol.clone());
-            s.refresh_due = true;
-            s.watchlist_dirty = true;
+            push_symbol(s, symbol);
             return;
         }
         verify_symbol(s, symbol);
@@ -381,18 +325,17 @@ fn add_symbol(s: &mut State) {
     }
 }
 
-/// Pushes a row and keeps the sort order.
-fn push_row(s: &mut State, symbol: String) {
-    s.rows.push(Row {
-        symbol,
-        cell: RowCell::Loading,
-    });
-    sort_rows(s, "symbol", SortDir::Ascending);
+/// Pushes a symbol to the active list, schedules its fetch and marks the state dirty.
+fn push_symbol(s: &mut State, symbol: String) {
+    s.active_mut().push_row(symbol);
+    s.refresh_due = true;
+    s.lists_dirty = true;
 }
 
 /// Checks a symbol against the data provider before it becomes a row: on success the
-/// row is added, on failure the error surfaces in the status line and nothing is
-/// added. Headless runs (handle `None`) skip the network.
+/// row is added to the list that was active when the add started, on failure the error
+/// surfaces in the status line and nothing is added. Headless runs (handle `None`)
+/// skip the network.
 fn verify_symbol(s: &mut State, symbol: String) {
     let Some(handle) = s.handle.clone() else {
         return;
@@ -402,10 +345,11 @@ fn verify_symbol(s: &mut State, symbol: String) {
     }
     s.verifying.push(symbol.clone());
     s.add_error = None;
+    let key = s.active_key();
     std::thread::spawn(move || {
         match provider::provider().fetch_quote(&symbol) {
             Ok(_) => handle.update(move |s: &mut State, tx: &mut Tx| {
-                land_verification(s, &symbol, Ok(()));
+                land_add(s, &key, &symbol, Ok(()));
                 tx.instant();
             }),
             Err(verify_error) => {
@@ -422,15 +366,18 @@ fn verify_symbol(s: &mut State, symbol: String) {
     });
 }
 
-/// Landing of a symbol check: adds the row on success, records the error otherwise.
-fn land_verification(s: &mut State, symbol: &str, result: Result<(), String>) {
+/// Landing of a successful symbol check: adds the row to the target list.
+fn land_add(s: &mut State, key: &str, symbol: &str, result: Result<(), String>) {
     s.verifying.retain(|v| v != symbol);
+    let Some(list) = s.list_mut_by_key(key) else {
+        return; // the target list was closed while the check ran
+    };
     match result {
         Ok(()) => {
-            if !s.rows.iter().any(|r| r.symbol == symbol) {
-                push_row(s, symbol.to_string());
+            if !list.contains(symbol) {
+                list.push_row(symbol.to_string());
                 s.refresh_due = true;
-                s.watchlist_dirty = true;
+                s.lists_dirty = true;
             }
         }
         Err(error) => s.add_error = Some(error),
@@ -484,160 +431,157 @@ fn search_label(s: &mut State, query: String) {
     });
 }
 
-/// Adds a symbol picked from the suggestions.
+/// Adds a symbol picked from the suggestions to the active list.
 fn pick_suggestion(s: &mut State, symbol: String) {
     s.suggestions = None;
-    if s.rows.iter().any(|r| r.symbol == symbol) {
+    if s.active().contains(&symbol) {
         return;
     }
-    push_row(s, symbol);
-    s.refresh_due = true;
-    s.watchlist_dirty = true;
+    push_symbol(s, symbol);
 }
 
-/// Removes a symbol from the watchlist.
+/// Removes a symbol from the active list.
 fn remove_symbol(s: &mut State, symbol: &str) {
-    s.rows.retain(|r| r.symbol != symbol);
-    s.pending = s.pending.min(s.rows.len());
-    s.refresh_due = true;
-    s.watchlist_dirty = true;
+    if s.active_mut().remove_symbol(symbol) {
+        s.refresh_due = true;
+        s.lists_dirty = true;
+    }
 }
 
-/// Opens a dedicated chart window for a symbol. One window per symbol: clicking a symbol
-/// whose window is already open brings it forward instead of duplicating it.
-pub fn open_chart(s: &mut State, symbol: String) {
-    open_chart_with(s, symbol, None, None);
+/// Appends a fresh untitled list and makes it the active tab (session-only until it
+/// is saved to a descriptor).
+fn new_list(s: &mut State) {
+    s.untitled_lists += 1;
+    s.lists.push(List::untitled(s.untitled_lists));
+    s.active = s.lists.len() - 1;
 }
 
-/// `placement`: geometry restored from the state file (`None`: record a fresh entry so
-/// the window is saved even before its placement arrives — Wayland never reports one).
-/// `restored`: the picker state saved with the previous session (`None`: a fresh
-/// window starts on 1D and resets any saved range).
-fn open_chart_with(
-    s: &mut State,
-    symbol: String,
-    placement: Option<persist::WindowBox>,
-    restored: Option<(usize, Option<provider::Range>)>,
-) {
-    s.last_opened = Some(symbol.clone());
-    let key = format!("chart-{symbol}");
-    if let Some(window) = s.charts.get(&key) {
-        window.open();
+/// Opens a descriptor as a new tab (activating its tab when already open). A file
+/// that cannot be read still opens, as an empty list showing the error.
+fn open_descriptor(s: &mut State, path: PathBuf) {
+    let key = path.to_string_lossy().into_owned();
+    if let Some(index) = s.list_index(&key) {
+        s.active = index;
         return;
     }
-    let mut spec = rune::WindowSpec::from_app(
-        &key,
-        chart::app_for(&symbol, s.handle.is_some(), restored.clone()),
-    );
-    if let Some(window) = placement
-        && !window.is_unset()
-    {
-        if window.position.is_some() {
-            spec = spec.window_placement(window.as_placement());
-        } else {
-            // Wayland: no position is observable, but size and maximized still restore.
-            spec.options.physical_size = Some((window.size[0], window.size[1]));
-            if window.maximized {
-                spec = spec.maximized(true);
-            }
-        }
-    }
-    let handle = rune::open_window(spec);
-    s.charts.insert(key, handle);
-    if s.handle.is_some() {
-        let record = placement.unwrap_or_default();
-        let (index, custom) = restored.unwrap_or((0, None));
-        s.save_error = persist::upsert_chart(&symbol, Some(record), index, custom).err();
-    }
-}
-
-fn quote_of(row: &Row) -> Option<&provider::Quote> {
-    match &row.cell {
-        RowCell::Ready(quote) => Some(quote),
-        _ => None,
-    }
-}
-
-fn numeric(row: &Row, col: &str) -> Option<f64> {
-    let quote = quote_of(row)?;
-    match col {
-        "price" => Some(quote.price),
-        "change" => quote.change,
-        "change_pct" => quote.change_pct,
-        "low" => quote.day_low,
-        "high" => quote.day_high,
-        _ => None,
-    }
-}
-
-fn text_of(row: &Row, col: &str) -> String {
-    let quote = quote_of(row);
-    match col {
-        "symbol" => row.symbol.clone(),
-        "name" => quote.map_or_else(String::new, |q| q.name.clone()),
-        "currency" => quote.map_or_else(String::new, |q| q.currency.clone()),
-        _ => String::new(),
-    }
-}
-
-fn compare_floats(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
-    match (a, b) {
-        (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    }
-}
-
-/// Sorts a row list by a table column id (shared with the quote-sheet windows).
-pub fn sort_row_list(rows: &mut [Row], col: &str, dir: SortDir) {
-    let ord = |a: &Row, b: &Row| match col {
-        "price" | "change" | "change_pct" | "low" | "high" => {
-            compare_floats(numeric(a, col), numeric(b, col))
-        }
-        "symbol" | "name" | "currency" => rune_kit::natural_cmp(&text_of(a, col), &text_of(b, col)),
-        _ => std::cmp::Ordering::Equal,
+    let list = match descriptor::load(&path) {
+        Ok(descriptor) => List::from_descriptor(path, descriptor, None),
+        Err(error) => List::from_descriptor(path, descriptor::Descriptor::default(), Some(error)),
     };
-    rows.sort_by(|a, b| dir.apply(ord(a, b)));
+    s.lists.push(list);
+    s.active = s.lists.len() - 1;
+    s.lists_dirty = true;
 }
 
-/// Sorts the rows by a table column id (`on_sort` handler and initial order).
-pub fn sort_rows(s: &mut State, col: &str, dir: SortDir) {
-    sort_row_list(&mut s.rows, col, dir);
+/// Closes a list's tab. The watchlist is permanent; an untitled list is simply
+/// dropped (it lives only for the session). Adjusts the active tab when needed.
+fn close_list(s: &mut State, key: &str) {
+    let Some(index) = s.list_index(key) else {
+        return;
+    };
+    if s.lists[index].key == WATCHLIST_KEY {
+        return;
+    }
+    s.lists.remove(index);
+    if s.active >= s.lists.len() {
+        s.active = s.lists.len().saturating_sub(1);
+    }
+    s.lists_dirty = true;
 }
 
-/// Starts a refresh cycle: one background fetch per symbol, results via `handle.update`.
+/// Saves the active list to its descriptor (an unsaved list asks where).
+fn save_active(s: &mut State, tx: &mut Tx) {
+    match s.active().path.clone() {
+        Some(path) => save_list_to(s, s.active, &path),
+        None => save_active_as(s, tx),
+    }
+}
+
+/// Opens a Save dialog and writes the active list where the user points; the list
+/// becomes descriptor-backed and persistent from then on.
+fn save_active_as(s: &mut State, tx: &mut Tx) {
+    let name = s.active().name.clone();
+    let options = FileDialogOptions {
+        title: "Save list".into(),
+        directory: Some(descriptor::ensure_default_dir()),
+        file_name: Some(format!(
+            "{}.yaml",
+            slug(&name).unwrap_or_else(|| "list".to_string())
+        )),
+        ..FileDialogOptions::default()
+    };
+    tx.save_file(
+        options,
+        |s: &mut State, result: rune::FileDialogResult, _| {
+            if let Ok(Some(path)) = result {
+                let index = s.active;
+                let list = &mut s.lists[index];
+                list.path = Some(path.clone());
+                list.key = path.to_string_lossy().into_owned();
+                save_list_to(s, index, &path);
+                s.lists_dirty = true;
+            }
+        },
+    );
+}
+
+/// Writes a list to its descriptor path; errors surface in the status line.
+fn save_list_to(s: &mut State, index: usize, path: &std::path::Path) {
+    if let Err(error) = s.lists[index].save_to(path) {
+        s.save_error = Some(error);
+    } else {
+        s.save_error = None;
+    }
+}
+
+/// Starts a refresh cycle: one background fetch per symbol of every list, results
+/// landing through `handle.update`.
 fn start_refresh(s: &mut State) {
-    s.generation = s.generation.wrapping_add(1);
     s.last_refresh = Some(Instant::now());
     s.refresh_due = false;
 
     let Some(handle) = s.handle.clone() else {
         return;
     };
-    if s.rows.is_empty() {
-        return;
+
+    let generation_by_key: Vec<(String, u64)> = s
+        .lists
+        .iter()
+        .map(|l| {
+            let generation = l.generation.wrapping_add(1);
+            (l.key.clone(), generation)
+        })
+        .collect();
+    for (i, list) in s.lists.iter_mut().enumerate() {
+        let (_, generation) = generation_by_key[i].clone();
+        list.generation = generation;
+        list.pending = list.rows.len();
     }
 
-    let generation = s.generation;
-    s.pending = s.rows.len();
-    let symbols: Vec<String> = s.rows.iter().map(|r| r.symbol.clone()).collect();
-    for symbol in symbols {
+    let jobs: Vec<(String, u64, String)> = s
+        .lists
+        .iter()
+        .flat_map(|l| {
+            let key = l.key.clone();
+            let generation = l.generation;
+            l.rows
+                .iter()
+                .map(move |r| (key.clone(), generation, r.symbol.clone()))
+        })
+        .collect();
+    for (key, generation, symbol) in jobs {
         let handle = handle.clone();
         std::thread::spawn(move || {
             let result = provider::provider().fetch_quote(&symbol);
             handle.update(move |s: &mut State, tx: &mut Tx| {
-                if s.generation != generation {
-                    return; // a newer refresh cycle superseded this fetch
+                if let Some(list) = s
+                    .list_mut_by_key(&key)
+                    .filter(|list| list.generation == generation)
+                {
+                    list.land(&symbol, result);
+                    list.pending = list.pending.saturating_sub(1);
                 }
-                if let Some(row) = s.rows.iter_mut().find(|r| r.symbol == symbol) {
-                    row.cell = match result {
-                        Ok(quote) => RowCell::Ready(quote),
-                        Err(error) => RowCell::Error(error),
-                    };
-                }
-                s.pending = s.pending.saturating_sub(1);
-                if s.pending == 0 {
+                if s.pending_total() == 0 {
                     s.last_refresh = Some(Instant::now());
                     s.last_update_text = Some(now_hhmm());
                     tx.wake_after(REFRESH_INTERVAL);
@@ -664,11 +608,10 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    // Quote-sheet windows restored from the state file open once, after launch; their
-    // saved geometry is re-read from the state file by open_descriptor.
-    if !s.pending_sheets.is_empty() {
-        let pending = std::mem::take(&mut s.pending_sheets);
-        for (path, _) in pending {
+    // Lists restored from the state file open as tabs once, after launch.
+    if !s.pending_lists.is_empty() {
+        let pending = std::mem::take(&mut s.pending_lists);
+        for path in pending {
             open_descriptor(s, path);
         }
         changed = true;
@@ -687,17 +630,20 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         s.charts.remove(&format!("chart-{symbol}"));
         changed = true;
     }
-    // Quote-sheet windows closed by the user drop their stale handles from here.
-    for path in persist::take_closed_sheets() {
-        s.sheets.remove(&format!("sheet-{path}"));
-        changed = true;
-    }
-    // Watchlist membership changed: save it.
-    if s.watchlist_dirty {
-        s.watchlist_dirty = false;
+    // Lists changed (membership or open set): save both.
+    if s.lists_dirty {
+        s.lists_dirty = false;
         if s.handle.is_some() {
-            let symbols: Vec<String> = s.rows.iter().map(|r| r.symbol.clone()).collect();
-            s.save_error = persist::set_watchlist(&symbols).err();
+            let symbols = s.lists[0].symbols();
+            let paths: Vec<String> = s
+                .lists
+                .iter()
+                .skip(1)
+                .filter_map(|l| l.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                .collect();
+            let result =
+                persist::set_watchlist(&symbols).and_then(|()| persist::set_open_lists(&paths));
+            s.save_error = result.err();
         }
         changed = true;
     }
@@ -715,7 +661,7 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    if s.pending > 0 {
+    if s.pending_total() > 0 {
         return changed;
     }
     let elapsed = s
@@ -731,8 +677,8 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Saves the watchlist window's placement, debounced through `poll`.
-fn watchlist_placement(s: &mut State, placement: WindowPlacement, tx: &mut Tx) -> bool {
+/// Saves the window's placement, debounced through `poll`.
+fn app_placement(s: &mut State, placement: WindowPlacement, tx: &mut Tx) -> bool {
     s.window_box = Some(persist::WindowBox::from_placement(&placement));
     if s.window_at.is_none() {
         s.window_at = Some(Instant::now());
@@ -741,10 +687,10 @@ fn watchlist_placement(s: &mut State, placement: WindowPlacement, tx: &mut Tx) -
     false
 }
 
-/// Saves the watchlist window's size and scale when they change (the Wayland path:
-/// no positions are observable there, so `on_placement` never fires). The save is
-/// gated on the handle in `poll`, like the placement's.
-fn watchlist_geometry(s: &mut State, geometry: WindowGeometry, tx: &mut Tx) -> bool {
+/// Saves the window's size and scale when they change (the Wayland path: no positions
+/// are observable there, so `on_placement` never fires). The save is gated on the
+/// handle in `poll`, like the placement's.
+fn app_geometry(s: &mut State, geometry: WindowGeometry, tx: &mut Tx) -> bool {
     let size = [geometry.physical_size.0, geometry.physical_size.1];
     let updated = match s.window_box {
         Some(window) => window.with_geometry(size, geometry.scale_factor, geometry.maximized),
@@ -768,99 +714,150 @@ fn watchlist_geometry(s: &mut State, geometry: WindowGeometry, tx: &mut Tx) -> b
 /// Writes the final session state when the app quits, so the file always reflects the
 /// last session even if nothing changed during it (first launch, no adds/removes).
 /// Incremental saves keep it current meanwhile; this one is authoritative.
-fn watchlist_quit(s: &mut State, _tx: &mut Tx) {
+fn app_quit(s: &mut State, _tx: &mut Tx) {
     if s.handle.is_none() {
         return; // headless runs and tests never touch the state file
     }
-    let symbols: Vec<String> = s.rows.iter().map(|r| r.symbol.clone()).collect();
-    let result = persist::set_watchlist(&symbols).and_then(|()| match s.window_box {
-        Some(window) => persist::set_watchlist_window(window),
-        None => Ok(()),
-    });
+    let symbols = s.lists[0].symbols();
+    let paths: Vec<String> = s
+        .lists
+        .iter()
+        .skip(1)
+        .filter_map(|l| l.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+        .collect();
+    let result = persist::set_watchlist(&symbols)
+        .and_then(|()| persist::set_open_lists(&paths))
+        .and_then(|()| match s.window_box {
+            Some(window) => persist::set_watchlist_window(window),
+            None => Ok(()),
+        });
     s.save_error = result.err();
 }
 
-/// The in-app menu bar: one pull-down menu per entry, above the title.
-fn menu_bar_row(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut bar = row().w_full().gap(2.0);
-    for which in MenuBar::ALL {
-        bar = bar.child(pull_down_menu(s, k, layer, which));
-    }
-    bar
+/// One ghost icon button for the toolbar (keyed for tests and a11y lookups).
+fn icon_button(k: &Kit, key: &str, icon: &'static rune::Icon, help: &str) -> El {
+    IconButton::new(icon)
+        .variant(IconButtonVariant::Ghost)
+        .help(help)
+        .build(k)
+        .key(key.to_string())
 }
 
-/// One pull-down menu of the menu bar: a trigger button plus the anchored menu.
-fn pull_down_menu(s: &State, k: &Kit, layer: &mut Vec<El>, which: MenuBar) -> El {
-    let open = s.open_menu == Some(which);
-    let trigger = Button::new(which.label())
-        .variant(ButtonVariant::Ghost)
-        .expanded(open)
-        .on_press(move |st: &mut State| {
-            st.open_menu = if st.open_menu == Some(which) {
-                None
-            } else {
-                Some(which)
-            };
-        })
-        .build(k);
-    let menu = Menu::new(which.key())
-        .trigger(trigger)
-        .placement(Placement::BottomStart)
-        .open(open)
-        .on_close(|st: &mut State| st.open_menu = None);
-    match which {
-        MenuBar::File => menu
-            .item(MenuItem::new("New chart…").on_select(|st: &mut State| {
-                st.open_menu = None;
-                st.new_chart_open = true;
-                st.new_chart_error = None;
-            }))
-            .item(
-                MenuItem::new("New quote sheet").on_select(|st: &mut State| {
-                    st.open_menu = None;
-                    open_quote_window(st, None, descriptor::Descriptor::default(), None, None);
-                }),
+/// Sorts the active list's rows by a table column id (`on_sort` handler).
+pub fn sort_active_rows(s: &mut State, col: &str, dir: SortDir) {
+    sort_row_list(&mut s.lists[s.active].rows, col, dir);
+}
+
+/// The toolbar: the window's icon bar, playing the role of the old menu bar. Its
+/// trailing icon opens the app menu (a pull-down anchored to it, mounted in `layer`).
+fn toolbar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let leading = row()
+        .gap(4.0)
+        .child(icon_button(k, "tb-new-list", &glyphs::PLUS, "New list").on_press(new_list))
+        .child(
+            icon_button(
+                k,
+                "tb-open-descriptor",
+                &glyphs::FOLDER_OPEN,
+                "Open descriptor…",
             )
-            .item(
-                MenuItem::new("Open descriptor…").on_select_tx(|st: &mut State, tx: &mut Tx| {
-                    st.open_menu = None;
-                    let options = FileDialogOptions {
-                        title: "Open descriptor".into(),
-                        directory: Some(descriptor::ensure_default_dir()),
-                        ..FileDialogOptions::default()
-                    }
-                    .filter("YAML descriptor", &["yaml", "yml"]);
-                    tx.open_file(options, |st: &mut State, result, _| match result {
-                        Ok(Some(path)) => open_descriptor(st, path),
-                        Ok(None) => {}
-                        Err(error) => st.save_error = Some(error.to_string()),
-                    });
-                }),
-            )
-            .separator()
-            .item(
-                MenuItem::new("Quit RustyTrade")
-                    .shortcut("Ctrl+Q")
-                    .on_select_tx(|st: &mut State, tx: &mut Tx| {
-                        st.open_menu = None;
-                        tx.quit();
-                    }),
-            )
-            .build(k, layer),
-        MenuBar::View => {
-            menu.item(MenuItem::new("Refresh now").shortcut("Ctrl+R").on_select(
-                |st: &mut State| {
-                    st.open_menu = None;
-                    st.refresh_due = true;
+            .on_press_tx(|_s: &mut State, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Open descriptor".into(),
+                    directory: Some(descriptor::ensure_default_dir()),
+                    ..FileDialogOptions::default()
+                }
+                .filter("YAML descriptor", &["yaml", "yml"]);
+                tx.open_file(options, |s: &mut State, result, _| match result {
+                    Ok(Some(path)) => open_descriptor(s, path),
+                    Ok(None) => {}
+                    Err(error) => s.save_error = Some(error.to_string()),
+                });
+            }),
+        )
+        .child(
+            icon_button(k, "tb-new-chart", &crate::chart::CHART_ICON, "New chart…").on_press(
+                |s: &mut State| {
+                    s.new_chart_open = true;
+                    s.new_chart_error = None;
                 },
-            ))
-            .build(k, layer)
-        }
-    }
+            ),
+        )
+        .child(
+            icon_button(k, "tb-save-list", &SAVE_ICON, "Save list (Ctrl+S)")
+                .on_press_tx(save_active),
+        )
+        .child(
+            icon_button(k, "tb-refresh", &REFRESH_ICON, "Refresh now (Ctrl+R)")
+                .on_press(|s: &mut State| s.refresh_due = true),
+        );
+
+    Toolbar::new()
+        .leading(leading)
+        .trailing(app_menu(s, k, layer))
+        .build(k)
 }
 
-/// App-level shortcuts: Ctrl+Q quits, Ctrl+R refreshes (`is_command` matches Cmd on
-/// macOS and Ctrl elsewhere).
+/// The app menu: a pull-down with the actions that have no toolbar icon.
+fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let open = s.open_menu;
+    let trigger = IconButton::new(&MENU_ICON)
+        .variant(IconButtonVariant::Ghost)
+        .help("Menu")
+        .expanded(open)
+        .on_press(|s: &mut State| s.open_menu = !s.open_menu)
+        .build(k)
+        .key("menu-app-trigger");
+    Menu::new("menu-app")
+        .trigger(trigger)
+        .placement(Placement::BottomEnd)
+        .open(open)
+        .on_close(|s: &mut State| s.open_menu = false)
+        .item(
+            MenuItem::new("Refresh now")
+                .shortcut("Ctrl+R")
+                .on_select(|s: &mut State| {
+                    s.open_menu = false;
+                    s.refresh_due = true;
+                }),
+        )
+        .item(MenuItem::new("Save list").shortcut("Ctrl+S").on_select_tx(
+            |s: &mut State, tx: &mut Tx| {
+                s.open_menu = false;
+                save_active(s, tx);
+            },
+        ))
+        .item(
+            MenuItem::new("Save list as…")
+                .shortcut("Ctrl+Shift+S")
+                .on_select_tx(|s: &mut State, tx: &mut Tx| {
+                    s.open_menu = false;
+                    save_active_as(s, tx);
+                }),
+        )
+        .item(
+            MenuItem::new("Close list")
+                .shortcut("Ctrl+W")
+                .on_select(|s: &mut State| {
+                    s.open_menu = false;
+                    let key = s.active_key();
+                    close_list(s, &key);
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Quit RustyTrade")
+                .shortcut("Ctrl+Q")
+                .on_select_tx(|s: &mut State, tx: &mut Tx| {
+                    s.open_menu = false;
+                    tx.quit();
+                }),
+        )
+        .build(k, layer)
+}
+
+/// App-level shortcuts: Ctrl+Q quits, Ctrl+R refreshes, Ctrl+S saves the active list,
+/// Ctrl+W closes it (`is_command` matches Cmd on macOS and Ctrl elsewhere).
 fn app_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.is_command('q') {
         tx.quit();
@@ -868,6 +865,19 @@ fn app_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.is_command('r') {
         s.refresh_due = true;
+        return true;
+    }
+    if event.is_command('s') {
+        if event.mods.shift {
+            save_active_as(s, tx);
+        } else {
+            save_active(s, tx);
+        }
+        return true;
+    }
+    if event.is_command('w') {
+        let key = s.active_key();
+        close_list(s, &key);
         return true;
     }
     false
@@ -889,19 +899,56 @@ fn status_line(s: &State) -> String {
     if let Some(error) = &s.add_error {
         return error.clone();
     }
+    let list = s.active();
+    if let Some(error) = &list.load_error {
+        return format!("Open failed: {error}");
+    }
     if let Some((first, rest)) = s.verifying.split_first() {
         return match rest.first() {
             Some(_) => format!("Checking {} and {} more…", first, rest.len()),
             None => format!("Checking {first}…"),
         };
     }
-    if s.pending > 0 {
-        return format!("Fetching {} of {}…", s.rows.len() - s.pending, s.rows.len());
+    if list.pending > 0 {
+        return format!(
+            "Fetching {} of {}…",
+            list.rows.len() - list.pending,
+            list.rows.len()
+        );
     }
+    let unsaved = if list.dirty { " · unsaved" } else { "" };
     match &s.last_update_text {
-        Some(at) => format!("{} symbols · updated {} UTC", s.rows.len(), at),
-        None => format!("{} symbols", s.rows.len()),
+        Some(at) => format!("{} symbols · updated {} UTC{unsaved}", list.rows.len(), at),
+        None => format!("{} symbols{unsaved}", list.rows.len()),
     }
+}
+
+/// The tab strip: one tab per quote list, the watchlist first and permanent.
+fn list_tabs(s: &State, k: &Kit) -> El {
+    let tabs: Vec<TabItem<State>> = s
+        .lists
+        .iter()
+        .map(|list| {
+            let dirty = if list.dirty { " •" } else { "" };
+            TabItem::new(list.key.clone(), format!("{}{dirty}", list.name))
+                .icon(&crate::icons::LIST_ICON)
+                .closable(list.key != WATCHLIST_KEY)
+        })
+        .collect();
+    let active_key = s.lists[s.active].key.clone();
+    TabStrip::new("list-tabs", TabOrientation::Horizontal)
+        .tabs(tabs)
+        .active(Some(&active_key))
+        .on_select(|s: &mut State, id, _| {
+            if let Some(index) = s.list_index(id) {
+                s.active = index;
+            }
+        })
+        .on_close(|s: &mut State, id, _| close_list(s, id))
+        .build(k)
+        // The strip grows to fill its column otherwise: hold it to one row of tabs.
+        .grow(0.0)
+        .h(36.0)
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -913,15 +960,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .h_full()
             .fill(theme::page_fill(&k)) // root fill: Rune's window clear color comes from here
-            .pt(20.0 + top)
+            .pt(8.0 + top)
             .pr(20.0 + right)
             .pb(20.0 + bottom)
             .pl(20.0 + left)
             .child(el)
     };
 
-    // The chart lives in its own window; the watchlist always shows here.
-    let title = text("RustyTrade").font(type_::TITLE).color(k.c.text_base);
+    let dirty_mark = if s.active().dirty { " •" } else { "" };
+    let title = text(format!("{}{dirty_mark}", s.active().name))
+        .key("list-title")
+        .font(type_::TITLE)
+        .color(k.c.text_base);
     let status = text(status_line(s))
         .key("status")
         .font(k.ty.text_small)
@@ -944,16 +994,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .variant(ButtonVariant::Submit)
         .on_press(add_symbol)
         .build(&k);
-    let refresh = Button::new("Refresh")
-        .on_press(|s: &mut State| s.refresh_due = true)
-        .build(&k);
+
+    let bar = toolbar(s, &k, &mut layer);
 
     let body = col()
         .w_full()
         .h_full()
         .gap(12.0)
         .fill(theme::page_fill(&k))
-        .child(menu_bar_row(s, &k, &mut layer))
+        .child(bar)
+        .child(list_tabs(s, &k))
         .child(
             row()
                 .w_full()
@@ -962,14 +1012,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(title)
                 .child(status),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(field)
-                .child(add)
-                .child(refresh),
-        )
+        .child(row().w_full().gap(8.0).child(field).child(add))
         .child(
             col()
                 .key("sheet")
@@ -1034,7 +1077,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             );
         }
         Dialog::new("new-chart", "New chart")
-            .description("Plot a symbol without adding it to the watchlist")
+            .description("Plot a symbol without adding it to a list")
             .fit()
             .open(true)
             .on_close(|s: &mut State| s.new_chart_open = false)
@@ -1169,7 +1212,7 @@ fn main() {
     }
     apply_backend(&args);
 
-    // Watchlist window: one app with its own state and poll-driven refresh. Chart
+    // Quote window: one app with its own state and poll-driven refresh. Chart
     // windows are opened on demand, one per symbol, through `rune::open_window`.
     if !is_headless(&args) {
         config::ensure_default_file();
@@ -1178,21 +1221,20 @@ fn main() {
     let mut spec = AppSpec::new("RustyTrade", (1080.0, 640.0), || unreachable!(), view);
     spec.poll = Some(poll);
     spec.on_key = Some(app_key);
-    let mut watchlist_app = theme::decorate(
+    let mut app = theme::decorate(
         App::new(spec)
-            .on_placement(watchlist_placement)
-            .on_window_geometry(watchlist_geometry)
-            .on_quit(watchlist_quit),
+            .on_placement(app_placement)
+            .on_window_geometry(app_geometry)
+            .on_quit(app_quit),
     );
     if let Some(window) = saved.as_ref().and_then(|saved| saved.watchlist_window)
         && !window.is_unset()
     {
-        watchlist_app = watchlist_app.window_placement(window.as_placement());
+        app = app.window_placement(window.as_placement());
     }
-    let own_handle = watchlist_app.handle();
+    let own_handle = app.handle();
     let init_own = own_handle.clone();
-    watchlist_app
-        .init(move || State::from_saved(Some(init_own), saved))
+    app.init(move || State::from_saved(Some(init_own), saved))
         .run();
     let _ = own_handle;
 }
@@ -1200,6 +1242,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::descriptor::Descriptor;
     use rune::{Env, Key, Mods, Runtime};
 
     #[test]
@@ -1219,13 +1262,6 @@ mod tests {
         }
     }
 
-    fn row(symbol: &str, cell: RowCell) -> Row {
-        Row {
-            symbol: symbol.to_string(),
-            cell,
-        }
-    }
-
     fn ready(symbol: &str, price: f64, change: f64) -> RowCell {
         RowCell::Ready(provider::Quote {
             symbol: symbol.to_string(),
@@ -1242,13 +1278,14 @@ mod tests {
     }
 
     #[test]
-    fn default_watchlist_is_sorted_by_symbol() {
+    fn the_default_watchlist_is_sorted_by_symbol() {
         let state = State::new(None);
-        let symbols: Vec<&str> = state.rows.iter().map(|r| r.symbol.as_str()).collect();
+        let symbols: Vec<String> = state.lists[0].symbols();
         let mut sorted = symbols.clone();
         sorted.sort_by(|a, b| rune_kit::natural_cmp(a, b));
         assert_eq!(symbols, sorted);
         assert_eq!(symbols.len(), DEFAULT_WATCHLIST.len());
+        assert_eq!(state.lists.len(), 1, "only the watchlist tab at launch");
     }
 
     #[test]
@@ -1260,45 +1297,56 @@ mod tests {
         add_symbol(&mut state);
         assert!(!state.refresh_due, "an existing symbol schedules nothing");
         assert_eq!(
-            state.rows.iter().filter(|r| r.symbol == "AAPL").count(),
+            state.lists[0]
+                .rows
+                .iter()
+                .filter(|r| r.symbol == "AAPL")
+                .count(),
             1,
             "no duplicate row"
         );
 
         state.input = TextEdit::new("  itm ");
         add_symbol(&mut state);
-        assert!(
-            state.rows.iter().any(|r| r.symbol == "ITM"),
-            "added (sorted into place)"
-        );
+        assert!(state.lists[0].contains("ITM"), "added (sorted into place)");
 
         state.input = TextEdit::new("bad symbol!");
         add_symbol(&mut state);
-        assert!(
-            !state.rows.iter().any(|r| r.symbol == "BAD SYMBOL!"),
-            "rejected"
-        );
+        assert!(!state.lists[0].contains("BAD SYMBOL!"), "rejected");
 
         state.input = TextEdit::new("itm");
         add_symbol(&mut state);
         assert_eq!(
-            state.rows.iter().filter(|r| r.symbol == "ITM").count(),
+            state.lists[0]
+                .rows
+                .iter()
+                .filter(|r| r.symbol == "ITM")
+                .count(),
             1,
             "deduped"
         );
     }
 
     #[test]
-    fn sort_rows_orders_numeric_and_text_columns() {
+    fn sort_active_rows_orders_numeric_and_text_columns() {
         let mut state = State::new(None);
-        state.rows = vec![
-            row("AAA", ready("AAA", 100.0, 1.0)),
-            row("BBB", ready("BBB", 300.0, -1.0)),
-            row("CCC", ready("CCC", 200.0, 0.0)),
+        state.lists[0].rows = vec![
+            Row {
+                symbol: "AAA".into(),
+                cell: ready("AAA", 100.0, 1.0),
+            },
+            Row {
+                symbol: "BBB".into(),
+                cell: ready("BBB", 300.0, -1.0),
+            },
+            Row {
+                symbol: "CCC".into(),
+                cell: ready("CCC", 200.0, 0.0),
+            },
         ];
 
-        sort_rows(&mut state, "price", SortDir::Descending);
-        let prices: Vec<f64> = state
+        sort_active_rows(&mut state, "price", SortDir::Descending);
+        let prices: Vec<f64> = state.lists[0]
             .rows
             .iter()
             .map(|r| match &r.cell {
@@ -1308,40 +1356,143 @@ mod tests {
             .collect();
         assert_eq!(prices, vec![300.0, 200.0, 100.0]);
 
-        sort_rows(&mut state, "change", SortDir::Ascending);
-        let symbols: Vec<&str> = state.rows.iter().map(|r| r.symbol.as_str()).collect();
+        sort_active_rows(&mut state, "change", SortDir::Ascending);
+        let symbols: Vec<&str> = state.lists[0]
+            .rows
+            .iter()
+            .map(|r| r.symbol.as_str())
+            .collect();
         assert_eq!(symbols, vec!["BBB", "CCC", "AAA"]);
 
-        sort_rows(&mut state, "symbol", SortDir::Descending);
-        let symbols: Vec<&str> = state.rows.iter().map(|r| r.symbol.as_str()).collect();
+        sort_active_rows(&mut state, "symbol", SortDir::Descending);
+        let symbols: Vec<&str> = state.lists[0]
+            .rows
+            .iter()
+            .map(|r| r.symbol.as_str())
+            .collect();
         assert_eq!(symbols, vec!["CCC", "BBB", "AAA"]);
     }
 
     #[test]
     fn remove_symbol_drops_the_row() {
         let mut state = State::new(None);
-        let before = state.rows.len();
+        let before = state.lists[0].rows.len();
         remove_symbol(&mut state, "AAPL");
-        assert_eq!(state.rows.len(), before - 1);
-        assert!(!state.rows.iter().any(|r| r.symbol == "AAPL"));
+        assert_eq!(state.lists[0].rows.len(), before - 1);
+        assert!(!state.lists[0].contains("AAPL"));
     }
 
     #[test]
-    fn add_and_remove_mark_the_watchlist_for_saving() {
+    fn add_and_remove_mark_the_lists_for_saving() {
         let mut state = State::new(None);
-        state.watchlist_dirty = false;
+        state.lists_dirty = false;
 
         state.input = TextEdit::new("itm");
         add_symbol(&mut state);
-        assert!(state.watchlist_dirty, "an added symbol is saved");
+        assert!(state.lists_dirty, "an added symbol is saved");
 
-        state.watchlist_dirty = false;
+        state.lists_dirty = false;
         remove_symbol(&mut state, "ITM");
-        assert!(state.watchlist_dirty, "a removed symbol is saved");
+        assert!(state.lists_dirty, "a removed symbol is saved");
     }
 
     #[test]
-    fn from_saved_restores_the_watchlist_and_queues_charts() {
+    fn a_new_list_opens_an_untitled_tab_and_targets_it() {
+        let mut state = State::new(None);
+        new_list(&mut state);
+        assert_eq!(state.lists.len(), 2);
+        assert_eq!(state.active, 1, "the new tab becomes active");
+        assert_eq!(state.lists[1].name, "Untitled");
+        assert!(state.lists[1].path.is_none(), "session-only until saved");
+
+        // Symbols land in the active (new) list, not the watchlist.
+        state.input = TextEdit::new("itm");
+        add_symbol(&mut state);
+        assert!(state.lists[1].contains("ITM"));
+        assert!(!state.lists[0].contains("ITM"));
+    }
+
+    #[test]
+    fn a_saved_descriptor_opens_as_a_tab_and_reactivates() {
+        let path =
+            std::env::temp_dir().join(format!("rustytrade-open-{}.yaml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        descriptor::save(
+            &path,
+            &Descriptor {
+                name: "Crypto".into(),
+                symbols: vec!["BTC-EUR".into()],
+            },
+        )
+        .expect("write the descriptor");
+
+        let mut state = State::new(None);
+        open_descriptor(&mut state, path.clone());
+        assert_eq!(state.lists.len(), 2);
+        assert_eq!(state.active, 1);
+        assert_eq!(state.lists[1].name, "Crypto");
+        assert!(state.lists[1].contains("BTC-EUR"));
+        assert!(state.lists_dirty, "the open set changed");
+
+        // Opening it again just activates the existing tab.
+        state.lists_dirty = false;
+        open_descriptor(&mut state, path.clone());
+        assert_eq!(state.lists.len(), 2, "no duplicate tab");
+        assert_eq!(state.active, 1);
+        assert!(!state.lists_dirty, "nothing changed");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unreadable_descriptor_still_opens_and_reports_the_error() {
+        let path = std::env::temp_dir().join(format!(
+            "rustytrade-open-broken-{}.yaml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "\tnot: [valid").expect("write junk");
+
+        let mut state = State::new(None);
+        open_descriptor(&mut state, path.clone());
+        assert_eq!(state.lists.len(), 2, "the tab still opens");
+        assert!(state.lists[1].load_error.is_some());
+        assert!(
+            status_line(&state).contains("Open failed"),
+            "the error shows: {}",
+            status_line(&state)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn closing_a_descriptor_tab_drops_it_and_marks_the_lists_dirty() {
+        let mut state = State::new(None);
+        new_list(&mut state); // active: untitled-1
+        let untitled_key = state.lists[1].key.clone();
+        close_list(&mut state, &untitled_key);
+        assert_eq!(state.lists.len(), 1, "the untitled tab is dropped");
+        assert_eq!(state.active, 0, "the watchlist becomes active again");
+        assert!(state.lists_dirty);
+
+        // An out-of-range active tab is pulled back into range by a real close.
+        state.lists.push(List::untitled(2));
+        state.active = 5;
+        close_list(&mut state, "untitled-2");
+        assert_eq!(state.active, 0, "clamped back into range");
+    }
+
+    #[test]
+    fn the_watchlist_tab_cannot_close() {
+        let mut state = State::new(None);
+        new_list(&mut state);
+        state.lists_dirty = false;
+        close_list(&mut state, WATCHLIST_KEY);
+        assert_eq!(state.lists.len(), 2, "the watchlist stays");
+        assert!(!state.lists_dirty, "nothing changed");
+    }
+
+    #[test]
+    fn from_saved_restores_the_watchlist_lists_and_queues_charts() {
         let saved = persist::SavedState {
             watchlist: vec!["TSLA".into(), "AAPL".into()],
             charts: vec![
@@ -1363,10 +1514,13 @@ mod tests {
                     custom: None,
                 },
             ],
+            sheets: vec![persist::SavedSheet {
+                path: "/tmp/crypto.yaml".into(),
+            }],
             ..persist::SavedState::default()
         };
         let state = State::from_saved(None, Some(saved));
-        let symbols: Vec<&str> = state.rows.iter().map(|r| r.symbol.as_str()).collect();
+        let symbols: Vec<String> = state.lists[0].symbols();
         assert_eq!(symbols, vec!["AAPL", "TSLA"], "restored and sorted");
         assert!(state.refresh_due, "the initial fetch still runs");
         assert_eq!(
@@ -1377,10 +1531,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["MSFT", "NVDA"]
         );
+        assert_eq!(state.pending_charts[0].range_index, Some(2));
         assert_eq!(
-            state.pending_charts[0].range_index,
-            Some(2),
-            "the saved range rides along"
+            state
+                .pending_lists
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["/tmp/crypto.yaml"],
+            "the saved open list reopens as a tab"
         );
         assert!(state.charts.is_empty(), "windows open on the first poll");
     }
@@ -1388,21 +1547,25 @@ mod tests {
     #[test]
     fn from_saved_keeps_an_emptied_watchlist_empty() {
         let state = State::from_saved(None, Some(persist::SavedState::default()));
-        assert!(state.rows.is_empty(), "no fallback to the defaults");
+        assert!(
+            state.lists[0].rows.is_empty(),
+            "no fallback to the defaults"
+        );
         assert!(state.pending_charts.is_empty());
+        assert!(state.pending_lists.is_empty());
     }
 
     #[test]
     fn from_saved_without_a_file_uses_the_default_watchlist() {
         let state = State::from_saved(None, None);
-        assert_eq!(state.rows.len(), DEFAULT_WATCHLIST.len());
+        assert_eq!(state.lists[0].rows.len(), DEFAULT_WATCHLIST.len());
         assert!(state.pending_charts.is_empty());
     }
 
     #[test]
     fn quitting_without_a_handle_never_touches_the_state_file() {
         let mut state = State::new(None);
-        watchlist_quit(&mut state, &mut Tx::default());
+        app_quit(&mut state, &mut Tx::default());
         assert_eq!(state.save_error, None, "the save was skipped, not failed");
     }
 
@@ -1428,93 +1591,25 @@ mod tests {
     }
 
     #[test]
-    fn the_file_menu_opens_shows_quit_and_closes_on_a_second_click() {
+    fn the_refresh_icon_schedules_a_refresh() {
         let mut rt = Runtime::new(
             State::new(None),
             view,
             (1080.0, 640.0),
             Env::new(false, 1.0),
         );
-        rt.frame(0.0);
-        let (x, y) = rt.find("menu-file-trigger").expect("the File menu trigger");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_eq!(rt.state.open_menu, Some(MenuBar::File));
-        let texts: Vec<String> = rt
-            .elements()
-            .iter()
-            .filter_map(|e| e.text.clone())
-            .collect();
-        assert!(
-            texts.iter().any(|t| t == "Quit RustyTrade"),
-            "quit item mounted: {texts:?}"
-        );
-        assert!(texts.iter().any(|t| t == "Ctrl+Q"), "shortcut shown");
-
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_eq!(rt.state.open_menu, None, "the trigger toggles it closed");
-    }
-
-    #[test]
-    fn clicking_another_menu_first_closes_then_opens() {
-        let mut rt = Runtime::new(
-            State::new(None),
-            view,
-            (1080.0, 640.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        let (fx, fy) = rt.find("menu-file-trigger").expect("File trigger");
-        rt.pointer_down(fx, fy);
-        rt.pointer_up(fx, fy);
-        rt.frame(0.0);
-        assert_eq!(rt.state.open_menu, Some(MenuBar::File));
-
-        // While the File menu is open, its modal layer takes the first click on the
-        // View trigger: the menu closes; the second click opens View.
-        let (vx, vy) = rt.find("menu-view-trigger").expect("View trigger");
-        rt.pointer_down(vx, vy);
-        rt.pointer_up(vx, vy);
-        rt.frame(0.0);
-        assert_eq!(rt.state.open_menu, None, "the first click only closes");
-        rt.pointer_down(vx, vy);
-        rt.pointer_up(vx, vy);
-        rt.frame(0.0);
-        assert_eq!(rt.state.open_menu, Some(MenuBar::View));
-        let texts: Vec<String> = rt
-            .elements()
-            .iter()
-            .filter_map(|e| e.text.clone())
-            .collect();
-        assert!(texts.iter().any(|t| t == "Refresh now"), "{texts:?}");
-    }
-
-    #[test]
-    fn ctrl_r_refreshes_through_the_app_key_handler() {
-        let mut rt = Runtime::new(
-            State::new(None),
-            view,
-            (1080.0, 640.0),
-            Env::new(false, 1.0),
-        );
-        rt.on_key = Some(app_key);
         rt.frame(0.0);
         rt.update(|s, _| s.refresh_due = false);
         rt.frame(0.0);
-        assert!(!rt.state.refresh_due);
-        rt.key(KeyEvent {
-            key: Key::Command('r'),
-            mods: Mods::default(),
-        });
+        let (x, y) = rt.find("tb-refresh").expect("the refresh icon");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert!(rt.state.refresh_due, "Ctrl+R schedules a refresh");
+        assert!(rt.state.refresh_due, "the icon scheduled a refresh");
     }
 
     #[test]
-    fn the_file_menu_lists_the_new_entries() {
+    fn the_new_list_icon_opens_an_untitled_tab() {
         let mut rt = Runtime::new(
             State::new(None),
             view,
@@ -1522,22 +1617,22 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        let (x, y) = rt.find("menu-file-trigger").expect("File trigger");
+        let (x, y) = rt.find("tb-new-list").expect("the new-list icon");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
+        assert_eq!(rt.state.lists.len(), 2, "a second tab opened");
+        assert_eq!(rt.state.active, 1, "the new tab is active");
         let texts: Vec<String> = rt
             .elements()
             .iter()
             .filter_map(|e| e.text.clone())
             .collect();
-        for expected in ["New chart…", "New quote sheet", "Open descriptor…"] {
-            assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
-        }
+        assert!(texts.iter().any(|t| t.contains("Untitled")), "{texts:?}");
     }
 
     #[test]
-    fn the_new_chart_dialog_opens_a_solo_chart() {
+    fn the_new_chart_icon_opens_the_dialog_and_it_opens_a_solo_chart() {
         let mut rt = Runtime::new(
             State::new(None),
             view,
@@ -1545,11 +1640,7 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        let (mx, my) = rt.find("menu-file-trigger").expect("File trigger");
-        rt.pointer_down(mx, my);
-        rt.pointer_up(mx, my);
-        rt.frame(0.0);
-        let (x, y) = rt.find("menu-file-item0").expect("New chart item");
+        let (x, y) = rt.find("tb-new-chart").expect("the new-chart icon");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         for _ in 0..3 {
@@ -1577,16 +1668,16 @@ mod tests {
         assert_eq!(
             rt.state.last_opened.as_deref(),
             Some("ITM"),
-            "the chart window opened without a watchlist row"
+            "the chart window opened without a list row"
         );
         assert!(
-            !rt.state.rows.iter().any(|r| r.symbol == "ITM"),
-            "the watchlist is untouched"
+            !rt.state.lists.iter().any(|l| l.contains("ITM")),
+            "the lists are untouched"
         );
     }
 
     #[test]
-    fn a_new_quote_sheet_opens_its_window() {
+    fn the_app_menu_opens_lists_its_actions_and_closes_on_a_second_click() {
         let mut rt = Runtime::new(
             State::new(None),
             view,
@@ -1594,15 +1685,79 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        let (mx, my) = rt.find("menu-file-trigger").expect("File trigger");
-        rt.pointer_down(mx, my);
-        rt.pointer_up(mx, my);
-        rt.frame(0.0);
-        let (x, y) = rt.find("menu-file-item1").expect("New quote sheet item");
+        let (x, y) = rt.find("menu-app-trigger").expect("the app menu trigger");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert_eq!(rt.state.sheets.len(), 1, "the sheet window is tracked");
+        assert!(rt.state.open_menu);
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        for expected in [
+            "Refresh now",
+            "Save list",
+            "Save list as\u{2026}",
+            "Quit RustyTrade",
+        ] {
+            assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+        }
+        assert!(texts.iter().any(|t| t == "Ctrl+Q"), "shortcut shown");
+
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.open_menu, "the trigger toggles it closed");
+    }
+
+    #[test]
+    fn ctrl_r_refreshes_through_the_app_key_handler() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.on_key = Some(app_key);
+        rt.frame(0.0);
+        rt.update(|s, _| s.refresh_due = false);
+        rt.frame(0.0);
+        assert!(!rt.state.refresh_due);
+        rt.key(KeyEvent {
+            key: Key::Command('r'),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.refresh_due, "Ctrl+R schedules a refresh");
+    }
+
+    #[test]
+    fn ctrl_w_closes_the_active_tab_but_never_the_watchlist() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.on_key = Some(app_key);
+        rt.frame(0.0);
+        rt.update(|s, _| new_list(s));
+        rt.frame(0.0);
+        assert_eq!(rt.state.lists.len(), 2);
+        rt.key(KeyEvent {
+            key: Key::Command('w'),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.lists.len(), 1, "the active tab closed");
+
+        rt.key(KeyEvent {
+            key: Key::Command('w'),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.lists.len(), 1, "the watchlist never closes");
     }
 
     #[test]
@@ -1610,12 +1765,17 @@ mod tests {
         let mut state = State::new(None);
         state.verifying.push("SGO".to_string());
 
-        land_verification(&mut state, "SGO", Err("no data for SGO".into()));
+        land_add(
+            &mut state,
+            WATCHLIST_KEY,
+            "SGO",
+            Err("no data for SGO".into()),
+        );
         assert!(
-            !state.rows.iter().any(|r| r.symbol == "SGO"),
+            !state.lists[0].contains("SGO"),
             "a bogus symbol never becomes a row"
         );
-        assert!(!state.watchlist_dirty, "nothing changed");
+        assert!(!state.lists_dirty, "nothing changed");
         assert_eq!(state.add_error.as_deref(), Some("no data for SGO"));
         assert!(state.verifying.is_empty(), "the check is settled");
         assert!(
@@ -1626,16 +1786,38 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_symbol_check_adds_the_row_and_marks_the_watchlist() {
+    fn a_successful_symbol_check_adds_the_row_to_its_target_list() {
         let mut state = State::new(None);
+        new_list(&mut state);
+        let key = state.lists[1].key.clone();
         state.refresh_due = false;
         state.verifying.push("ITM".to_string());
 
-        land_verification(&mut state, "ITM", Ok(()));
-        assert!(state.rows.iter().any(|r| r.symbol == "ITM"));
+        land_add(&mut state, &key, "ITM", Ok(()));
+        assert!(state.lists[1].contains("ITM"));
+        assert!(
+            !state.lists[0].contains("ITM"),
+            "only the target list grows"
+        );
         assert!(state.refresh_due, "the new row is fetched");
-        assert!(state.watchlist_dirty, "the watchlist is saved");
+        assert!(state.lists_dirty, "the change is saved");
         assert_eq!(state.add_error, None);
+        assert!(state.verifying.is_empty());
+    }
+
+    #[test]
+    fn a_check_for_a_closed_list_is_dropped() {
+        let mut state = State::new(None);
+        new_list(&mut state);
+        let key = state.lists[1].key.clone();
+        state.verifying.push("ITM".to_string());
+        close_list(&mut state, &key);
+
+        land_add(&mut state, &key, "ITM", Ok(()));
+        assert!(
+            !state.lists.iter().any(|l| l.contains("ITM")),
+            "no list resurrects"
+        );
         assert!(state.verifying.is_empty());
     }
 
@@ -1677,9 +1859,9 @@ mod tests {
 
         // Picking a suggestion adds the row (symbol as returned by Yahoo).
         pick_suggestion(&mut state, "SGO.PA".to_string());
-        assert!(state.rows.iter().any(|r| r.symbol == "SGO.PA"));
+        assert!(state.lists[0].contains("SGO.PA"));
         assert!(state.refresh_due);
-        assert!(state.watchlist_dirty);
+        assert!(state.lists_dirty);
         assert_eq!(state.suggestions, None, "the dialog closed");
     }
 
@@ -1715,7 +1897,7 @@ mod tests {
             rt.elements()
                 .iter()
                 .any(|e| e.key.as_deref() == Some("status")),
-            "the watchlist stays on screen"
+            "the quote window stays on screen"
         );
     }
 
@@ -1729,7 +1911,7 @@ mod tests {
             let trigger = el()
                 .size(400.0, 200.0)
                 .on_secondary_press(|s: &mut State, point, _| {
-                    s.menu = Some((s.rows[0].symbol.clone(), point));
+                    s.menu = Some((s.lists[0].rows[0].symbol.clone(), point));
                 });
             let body = context_menu("row-menu", trigger, s.menu.as_ref().map(|(_, p)| *p))
                 .item(MenuItem::new("Remove").on_select(|s: &mut State| {
@@ -1767,12 +1949,16 @@ mod tests {
             "the menu is mounted"
         );
 
-        let before = rt.state.rows.len();
+        let before = rt.state.lists[0].rows.len();
         let (x, y) = rt.find("row-menu-item0").expect("menu item");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert_eq!(rt.state.rows.len(), before - 1, "the row was removed");
+        assert_eq!(
+            rt.state.lists[0].rows.len(),
+            before - 1,
+            "the row was removed"
+        );
         assert!(rt.state.menu.is_none(), "the menu closed");
     }
 }

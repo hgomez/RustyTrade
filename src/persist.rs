@@ -1,4 +1,5 @@
-//! Persistence of the watchlist and open chart windows to a YAML state file.
+//! Persistence of the quote window's lists and open chart windows to a YAML state
+//! file.
 //!
 //! The file lives at `$XDG_CONFIG_HOME/rustytrade/state.yaml` (or
 //! `$HOME/.config/rustytrade/state.yaml`), overridable with `RUSTYTRADE_STATE`. It is
@@ -116,12 +117,10 @@ pub struct SavedChart {
 /// One open news window: its symbol and saved geometry (same shape as a chart entry).
 pub type SavedNews = SavedChart;
 
-/// One open quote-sheet window: its descriptor file and saved geometry.
+/// One open quote list: its descriptor file (the watchlist is persisted separately).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedSheet {
     pub path: String,
-    #[serde(flatten)]
-    pub window: WindowBox,
 }
 
 /// The whole persisted application state.
@@ -136,7 +135,7 @@ pub struct SavedState {
     /// Chart windows that were open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charts: Vec<SavedChart>,
-    /// Quote-sheet windows that were open (descriptor files).
+    /// Open quote lists (descriptor files); the watchlist is always the first tab.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheets: Vec<SavedSheet>,
     /// News windows that were open.
@@ -165,10 +164,6 @@ static SAVE_LOCK: Mutex<()> = Mutex::new(());
 /// drains the queue to drop their stale `WindowHandle`s. Cross-app by design: the
 /// chart window's close hook cannot reach the watchlist's state directly.
 static CLOSED_CHARTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Quote-sheet windows that closed on their own; same cross-app pattern, keyed by
-/// descriptor path.
-static CLOSED_SHEETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Reads a state file. `None` when it does not exist yet (first launch); a file that
 /// exists but cannot be read or parsed falls back to an empty state with the reason on
@@ -277,27 +272,18 @@ pub fn remove_chart(symbol: &str) -> Result<(), String> {
     })
 }
 
-/// Inserts or updates a quote-sheet window's entry.
-pub fn upsert_sheet(sheet_path: &str, window: WindowBox) -> Result<(), String> {
-    modify_on(&path(), |state| {
-        match state
-            .sheets
-            .iter_mut()
-            .find(|sheet| sheet.path == sheet_path)
-        {
-            Some(sheet) => sheet.window = window,
-            None => state.sheets.push(SavedSheet {
-                path: sheet_path.to_string(),
-                window,
-            }),
-        }
-    })
+/// Replaces the saved open-list set (descriptor paths, in tab order).
+pub fn set_open_lists(paths: &[String]) -> Result<(), String> {
+    set_open_lists_at(&path(), paths)
 }
 
-/// Removes a quote-sheet window's entry (the window was closed by the user).
-pub fn remove_sheet(sheet_path: &str) -> Result<(), String> {
-    modify_on(&path(), |state| {
-        state.sheets.retain(|sheet| sheet.path != sheet_path)
+/// The load-modify-write body of [`set_open_lists`], split out for unit tests.
+fn set_open_lists_at(path: &Path, paths: &[String]) -> Result<(), String> {
+    modify_on(path, |state| {
+        state.sheets = paths
+            .iter()
+            .map(|path| SavedSheet { path: path.clone() })
+            .collect();
     })
 }
 
@@ -332,30 +318,6 @@ pub fn news_window(symbol: &str) -> Option<WindowBox> {
             .find(|news| news.symbol == symbol)
             .map(|news| news.window)
     })
-}
-
-/// The saved geometry of one quote-sheet window, if it has one.
-pub fn sheet_window(path: &str) -> Option<WindowBox> {
-    load().and_then(|state| {
-        state
-            .sheets
-            .iter()
-            .find(|sheet| sheet.path == path)
-            .map(|sheet| sheet.window)
-    })
-}
-
-/// Records that a quote-sheet window closed on its own (not as part of an app quit).
-pub fn note_sheet_closed(path: &str) {
-    let mut closed = CLOSED_SHEETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !closed.iter().any(|p| p == path) {
-        closed.push(path.to_string());
-    }
-}
-
-/// Takes the descriptor paths of quote-sheet windows closed since the last call.
-pub fn take_closed_sheets() -> Vec<String> {
-    std::mem::take(&mut *CLOSED_SHEETS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Records that a chart window closed on its own (not as part of an app quit).
@@ -413,7 +375,6 @@ mod tests {
             }],
             sheets: vec![SavedSheet {
                 path: "/tmp/crypto.yaml".into(),
-                window: box_at(50, 60),
             }],
             news: vec![SavedNews {
                 symbol: "AAPL".into(),
@@ -513,45 +474,10 @@ mod tests {
     }
 
     #[test]
-    fn sheet_entries_upsert_remove_and_report_geometry() {
-        let path = temp_path("sheets");
-        modify_on(&path, |state| {
-            state.sheets.push(SavedSheet {
-                path: "/tmp/a.yaml".into(),
-                window: box_at(1, 2),
-            })
-        })
-        .expect("insert");
-        modify_on(&path, |state| {
-            state.sheets.push(SavedSheet {
-                path: "/tmp/b.yaml".into(),
-                window: WindowBox::default(),
-            })
-        })
-        .expect("insert");
-        modify_on(&path, |state| {
-            if let Some(sheet) = state.sheets.iter_mut().find(|s| s.path == "/tmp/a.yaml") {
-                sheet.window = box_at(3, 4);
-            }
-        })
-        .expect("update");
-
-        let state = load_at(&path).expect("the file exists");
-        assert_eq!(state.sheets.len(), 2);
-        assert_eq!(
-            state
-                .sheets
-                .iter()
-                .find(|s| s.path == "/tmp/a.yaml")
-                .map(|s| s.window),
-            Some(box_at(3, 4)),
-            "the update replaced the geometry"
-        );
-
-        modify_on(&path, |state| {
-            state.sheets.retain(|sheet| sheet.path != "/tmp/a.yaml")
-        })
-        .expect("remove");
+    fn open_lists_replace_as_a_set() {
+        let path = temp_path("open-lists");
+        set_open_lists_at(&path, &["/tmp/a.yaml".into()]).expect("save");
+        set_open_lists_at(&path, &["/tmp/b.yaml".into(), "/tmp/c.yaml".into()]).expect("save");
         let state = load_at(&path).expect("the file exists");
         assert_eq!(
             state
@@ -559,22 +485,35 @@ mod tests {
                 .iter()
                 .map(|s| s.path.as_str())
                 .collect::<Vec<_>>(),
-            vec!["/tmp/b.yaml"]
+            vec!["/tmp/b.yaml", "/tmp/c.yaml"],
+            "the latest set wins, in order"
         );
+        set_open_lists_at(&path, &[]).expect("save");
+        let state = load_at(&path).expect("the file exists");
+        assert!(state.sheets.is_empty(), "closing every list saves nothing");
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn closed_sheet_notes_dedupe_and_drain() {
-        note_sheet_closed("/tmp/a.yaml");
-        note_sheet_closed("/tmp/a.yaml");
-        note_sheet_closed("/tmp/b.yaml");
-        let drained = take_closed_sheets();
+    fn old_state_files_with_sheet_geometry_still_load() {
+        // Written by an older version: sheet entries carried a flattened window box.
+        let path = temp_path("old-sheets");
+        std::fs::write(
+            &path,
+            "sheets:\n  - path: /tmp/a.yaml\n    size: [960, 600]\n    scale: 1.0\n",
+        )
+        .expect("write old state");
+        let loaded = load_at(&path).expect("the file exists");
         assert_eq!(
-            drained,
-            vec!["/tmp/a.yaml".to_string(), "/tmp/b.yaml".to_string()]
+            loaded
+                .sheets
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/tmp/a.yaml"],
+            "the path survives; the geometry is dropped"
         );
-        assert!(take_closed_sheets().is_empty(), "drained once");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
