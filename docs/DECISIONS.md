@@ -918,3 +918,24 @@ several quote grids across screens.
 **Consequences.** One symbol = one chart window wherever the click came from;
 workspace switches tear down and rebuild the full panel set; the descriptor
 format and per-list behaviour are unchanged.
+
+## D-030 — List renaming
+
+**Date:** 2026-06
+
+**Context.** Quote lists had fixed names: descriptor files carried their name,
+the built-in watchlist was hard-coded to "Watchlist", untitled lists were
+"Untitled".
+
+**Decision.** Double-clicking a tab (or the app menu's *Rename list*) swaps the
+title for an inline editor (rune-kit's `TabItem::editor`), prefilled and
+committed on Enter; selecting another tab cancels. Persistence follows the
+list's kind: a descriptor-backed list saves its file immediately (the name is
+the descriptor's `name` field), the built-in watchlist persists a new
+`Workspace.watchlist_name` (absent = the default, keeping old files valid), and
+untitled lists stay session-only (nothing to persist until *Save as*). An empty
+name cancels.
+
+**Consequences.** Renames are crash-safe for descriptors and the watchlist; the
+tab title, the panel's title row and the table's accessible name all derive
+from `List.name`.

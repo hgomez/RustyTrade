@@ -47,11 +47,12 @@ pub struct List {
 }
 
 impl List {
-    /// The built-in first tab: the watchlist persisted in the state file.
-    pub fn watchlist(symbols: Vec<String>) -> List {
+    /// The built-in first tab: the watchlist persisted in the state file, under
+    /// `name` (renamable; the state file remembers it).
+    pub fn watchlist_named(name: &str, symbols: Vec<String>) -> List {
         let mut list = List {
             key: "watchlist".to_string(),
-            name: "Watchlist".to_string(),
+            name: name.to_string(),
             path: None,
             dirty: false,
             load_error: None,
@@ -68,6 +69,11 @@ impl List {
         };
         sort_row_list(&mut list.rows, "symbol", SortDir::Ascending);
         list
+    }
+
+    /// The built-in watchlist under its default name.
+    pub fn watchlist(symbols: Vec<String>) -> List {
+        List::watchlist_named("Watchlist", symbols)
     }
 
     /// A fresh untitled list (session-only until it is saved to a descriptor).

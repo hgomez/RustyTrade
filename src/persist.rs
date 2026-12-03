@@ -162,6 +162,9 @@ pub struct Workspace {
     /// Secondary Market Watch panels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<SavedQuote>,
+    /// The built-in watchlist's display name (absent: "Watchlist").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchlist_name: Option<String>,
 }
 
 /// The name of the workspace pre-existing state files migrate into.
@@ -209,6 +212,7 @@ impl Workspace {
             sheets: Vec::new(),
             news: Vec::new(),
             quotes: Vec::new(),
+            watchlist_name: None,
         }
     }
 }
@@ -455,6 +459,18 @@ pub fn set_open_lists(paths: &[String]) -> Result<(), String> {
     set_open_lists_at(&path(), paths)
 }
 
+/// Saves the built-in watchlist's display name.
+pub fn set_watchlist_name(name: &str) -> Result<(), String> {
+    set_watchlist_name_at(&path(), name)
+}
+
+/// The load-modify-write body of [`set_watchlist_name`], split out for unit tests.
+fn set_watchlist_name_at(path: &Path, name: &str) -> Result<(), String> {
+    modify_on(path, |workspace| {
+        workspace.watchlist_name = Some(name.to_string());
+    })
+}
+
 /// The load-modify-write body of [`set_open_lists`], split out for unit tests.
 fn set_open_lists_at(path: &Path, paths: &[String]) -> Result<(), String> {
     modify_on(path, |state| {
@@ -584,6 +600,7 @@ mod tests {
                 Workspace {
                     watchlist: vec!["AAPL".into(), "^FCHI".into()],
                     watchlist_window: Some(box_at(10, 20)),
+                    watchlist_name: Some("Long-term".into()),
                     charts: vec![SavedChart {
                         symbol: "MSFT".into(),
                         window: box_at(30, 40),

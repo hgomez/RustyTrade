@@ -133,6 +133,8 @@ pub struct State {
     pub(crate) menu: Option<(String, PointerPress)>,
     /// Whether the app menu (the toolbar's trailing pull-down) is open.
     open_menu: bool,
+    /// A tab rename in progress: `(list key, editor)`; committed on Enter.
+    renaming: Option<(String, TextEdit)>,
     /// Which Market Watch panel this window is (the primary hosts the watchlist).
     panel: Panel,
     /// Chart windows restored from the state file, opened by the first `poll`.
@@ -203,6 +205,7 @@ impl State {
             refresh_due: true, // the first poll starts the initial fetch
             menu: None,
             open_menu: false,
+            renaming: None,
             panel: Panel::Primary,
             pending_charts: Vec::new(),
             pending_news: Vec::new(),
@@ -287,7 +290,12 @@ impl State {
         state.workspace = workspace;
         state.panel = panel.clone();
         if panel == Panel::Primary {
-            state.lists[0] = List::watchlist(saved.watchlist);
+            let watchlist_name = saved
+                .watchlist_name
+                .as_deref()
+                .unwrap_or("Watchlist")
+                .to_string();
+            state.lists[0] = List::watchlist_named(&watchlist_name, saved.watchlist);
         } else {
             // Secondaries have no watchlist tab; they start with one untitled list
             // and their saved descriptor tabs are opened by the init closure.
@@ -566,6 +574,54 @@ fn open_descriptor(s: &mut State, path: PathBuf) {
 
 /// Closes a list's tab. The watchlist is permanent; an untitled list is simply
 /// dropped (it lives only for the session). Adjusts the active tab when needed.
+/// Starts renaming the list whose tab is `key`: the tab's title becomes an editor
+/// prefilled with the current name (committed on Enter, cancelled by selecting
+/// another tab).
+fn start_rename(s: &mut State, key: &str) {
+    if s.renaming.is_some() {
+        return;
+    }
+    let Some(list) = s.list_index(key).map(|i| &s.lists[i]) else {
+        return;
+    };
+    s.renaming = Some((key.to_string(), TextEdit::new(list.name.clone())));
+}
+
+/// Commits a tab rename: renames the list and persists it (descriptor-backed lists
+/// save their file immediately, the built-in watchlist saves its name to the state
+/// file, untitled lists are session-only).
+fn commit_rename(s: &mut State) {
+    let Some((key, edit)) = s.renaming.take() else {
+        return;
+    };
+    let text = edit.text.clone();
+    rename_list(s, &key, text);
+}
+
+/// The pure body of a rename (shared by the inline editor and tests).
+fn rename_list(s: &mut State, key: &str, name: String) {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return; // an empty name cancels
+    }
+    let Some(index) = s.list_index(key) else {
+        return;
+    };
+    s.lists[index].name = name.clone();
+    let path = s.lists[index].path.clone();
+    match path {
+        Some(path) => save_list_to(s, index, &path),
+        None if key == WATCHLIST_KEY => {
+            if s.handle.is_some()
+                && let Err(error) = persist::set_watchlist_name(&name)
+            {
+                s.save_error = Some(error);
+            }
+        }
+        None => {} // untitled: session-only, nothing to persist
+    }
+}
+
 fn close_list(s: &mut State, key: &str) {
     let Some(index) = s.list_index(key) else {
         return;
@@ -990,8 +1046,10 @@ fn app_quit(s: &mut State, _tx: &mut Tx) {
         .skip(1)
         .filter_map(|l| l.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
         .collect();
+    let watchlist_name = s.lists[0].name.clone();
     let result = persist::set_watchlist(&symbols)
         .and_then(|()| persist::set_open_lists(&paths))
+        .and_then(|()| persist::set_watchlist_name(&watchlist_name))
         .and_then(|()| match s.window_box {
             Some(window) => persist::set_watchlist_window(window),
             None => Ok(()),
@@ -1099,6 +1157,11 @@ fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 open_secondary_panel(live);
             }),
         )
+        .item(MenuItem::new("Rename list").on_select(|s: &mut State| {
+            s.open_menu = false;
+            let key = s.active_key();
+            start_rename(s, &key);
+        }))
         .item(MenuItem::new("Save list").shortcut("Ctrl+S").on_select_tx(
             |s: &mut State, tx: &mut Tx| {
                 s.open_menu = false;
@@ -1322,9 +1385,24 @@ fn list_tabs(s: &State, k: &Kit) -> El {
         .iter()
         .map(|list| {
             let dirty = if list.dirty { " •" } else { "" };
-            TabItem::new(list.key.clone(), format!("{}{dirty}", list.name))
+            let mut tab = TabItem::new(list.key.clone(), format!("{}{dirty}", list.name))
                 .icon(&crate::icons::LIST_ICON)
-                .closable(list.key != WATCHLIST_KEY)
+                .closable(list.key != WATCHLIST_KEY);
+            // A rename in progress swaps the title for an inline editor.
+            if let Some((key, edit)) = &s.renaming
+                && *key == list.key
+            {
+                tab = tab.editor(
+                    text_input(edit, k.ty.body)
+                        .key("tab-rename")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| &mut s.renaming.as_mut().expect("renaming").1)
+                        .on_submit(|s: &mut State, _| commit_rename(s)),
+                );
+            }
+            tab
         })
         .collect();
     let active_key = s.lists[s.active].key.clone();
@@ -1332,10 +1410,12 @@ fn list_tabs(s: &State, k: &Kit) -> El {
         .tabs(tabs)
         .active(Some(&active_key))
         .on_select(|s: &mut State, id, _| {
+            s.renaming = None; // clicking another tab cancels a pending rename
             if let Some(index) = s.list_index(id) {
                 s.active = index;
             }
         })
+        .on_double_click(|s: &mut State, id, _| start_rename(s, id))
         .on_close(|s: &mut State, id, _| close_list(s, id))
         .build(k)
         // The strip grows to fill its column otherwise: hold it to one row of tabs.
@@ -2420,17 +2500,165 @@ mod workspace_tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        // Items: Refresh(0), Save(1), Save as(2), Close(3), Save workspace as(4),
-        // Quit(5) (the default state has no other workspaces, so no open/delete items).
-        let (x, y) = rt
-            .find("menu-app-item6")
+        // Click by text: the items' index keys shift whenever the menu changes.
+        let elements = rt.elements();
+        let item = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Save workspace as\u{2026}"))
             .expect("the Save workspace as… item");
+        let (x, y) = (
+            item.rect[0] + item.rect[2] / 2.0,
+            item.rect[1] + item.rect[3] / 2.0,
+        );
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         for _ in 0..3 {
             rt.frame(1.0 / 60.0);
         }
         assert!(rt.state.workspace_save_open, "the dialog opened");
+        assert!(!rt.state.open_menu, "the menu closed");
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+    use crate::descriptor::Descriptor;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn renaming_a_descriptor_list_saves_its_file() {
+        let path =
+            std::env::temp_dir().join(format!("rustytrade-rename-{}.yaml", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        descriptor::save(
+            &path,
+            &Descriptor {
+                name: "Crypto".into(),
+                symbols: vec!["BTC-EUR".into()],
+            },
+        )
+        .expect("write the descriptor");
+
+        let mut state = State::new(None);
+        open_descriptor(&mut state, path.clone());
+        let key = state.lists[1].key.clone();
+
+        rename_list(&mut state, &key, "  Altcoins  ".into());
+        assert_eq!(state.lists[1].name, "Altcoins", "trimmed");
+        let saved = descriptor::load(&path).expect("the file exists");
+        assert_eq!(
+            saved.name, "Altcoins",
+            "the descriptor file carries the name"
+        );
+        assert!(!state.lists[1].dirty, "the rename was saved, not staged");
+        assert_eq!(state.save_error, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn renaming_the_watchlist_updates_its_tab_and_nothing_else_writes_headless() {
+        let mut state = State::new(None);
+        rename_list(&mut state, WATCHLIST_KEY, "Long-term".into());
+        assert_eq!(state.lists[0].name, "Long-term");
+        assert_eq!(state.save_error, None, "headless runs never write");
+        // The table's sheet title follows the list name.
+        assert_eq!(state.active().name, "Long-term");
+    }
+
+    #[test]
+    fn an_empty_rename_is_a_cancel_and_unknown_keys_are_ignored() {
+        let mut state = State::new(None);
+        rename_list(&mut state, WATCHLIST_KEY, "   ".into());
+        assert_eq!(state.lists[0].name, "Watchlist", "empty: cancelled");
+        rename_list(&mut state, "missing", "Nope".into());
+        assert_eq!(state.lists.len(), 1, "no list was created");
+    }
+
+    #[test]
+    fn renaming_an_untitled_list_stays_session_only() {
+        let mut state = State::new(None);
+        new_list(&mut state);
+        let key = state.lists[1].key.clone();
+        state.lists_dirty = false;
+        rename_list(&mut state, &key, "Scratch".into());
+        assert_eq!(state.lists[1].name, "Scratch");
+        assert!(
+            !state.lists_dirty,
+            "nothing to persist for an untitled list"
+        );
+    }
+
+    #[test]
+    fn the_double_click_starts_an_inline_rename() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("t-watchlist").expect("the watchlist tab");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let Some((key, edit)) = &rt.state.renaming else {
+            panic!("no rename started");
+        };
+        assert_eq!(key, WATCHLIST_KEY);
+        assert_eq!(edit.text, "Watchlist", "the editor is prefilled");
+
+        // The tab renders an editor instead of its title while renaming.
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tab-rename")),
+            "the inline editor is mounted"
+        );
+    }
+
+    #[test]
+    fn the_menu_starts_renaming_the_active_list() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("menu-app-trigger").expect("the app menu trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        eprintln!(
+            "DBG texts: {:?}",
+            rt.elements()
+                .iter()
+                .filter_map(|e| e.text.clone())
+                .collect::<Vec<_>>()
+        );
+        // Menu items are keyed by index (fragile across menu edits): click by text.
+        let elements = rt.elements();
+        let item = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Rename list"))
+            .expect("the Rename list item");
+        let (x, y) = (
+            item.rect[0] + item.rect[2] / 2.0,
+            item.rect[1] + item.rect[3] / 2.0,
+        );
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.state.renaming.is_some(),
+            "the active list's rename started"
+        );
         assert!(!rt.state.open_menu, "the menu closed");
     }
 }

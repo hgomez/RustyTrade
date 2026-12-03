@@ -88,6 +88,10 @@ from [Yahoo Finance](https://finance.yahoo.com/).
     `Ctrl+S` saves the active list's descriptor, `Ctrl+Shift+S` saves it under a
     new name, `Ctrl+W` closes its tab (never the watchlist), `Ctrl+R` refreshes,
     `Ctrl+Q` quits (`Cmd` on macOS).
+  - **List renaming**: double-click a tab (or *≡ → Rename list*) to rename the
+    list in place. Descriptor-backed lists save their file immediately; the
+    built-in watchlist's name persists in the workspace; untitled lists are
+    session-only.
   - **Named workspaces**: the `≡` menu lists *Open workspace: {name}* and *Delete
     workspace: {name}* items plus *Save workspace as…*. Switching snapshots the
     current panels, closes every chart/news/panel window, then restores the target
