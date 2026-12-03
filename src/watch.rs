@@ -1339,7 +1339,33 @@ fn app_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         request_removal(s);
         return true;
     }
+    // `g` plots the cursored (or first selected) row's chart.
+    if event.key == Key::Text("g".into()) {
+        request_chart(s);
+        return true;
+    }
     false
+}
+
+/// `g` on the table: opens the chart of the keyboard cursor's row (the first
+/// selected row otherwise). No-op while a dialog or the tab rename editor holds
+/// the focus.
+fn request_chart(s: &mut State) {
+    if s.pending_removal.is_some()
+        || s.new_chart_open
+        || s.workspace_save_open
+        || s.renaming.is_some()
+    {
+        return;
+    }
+    let list = s.active();
+    let symbol = list.table.cursor().or_else(|| list.table.selected().next());
+    let Some(symbol) = symbol else {
+        return;
+    };
+    if list.contains(symbol) {
+        open_chart(s, symbol.to_string());
+    }
 }
 
 /// Delete on the table: asks to remove the selected rows (or the keyboard
@@ -2316,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_press_opens_the_chart_window() {
+    fn a_row_click_no_longer_opens_the_chart() {
         let mut rt = Runtime::new(
             State::new(None),
             view,
@@ -2329,9 +2355,8 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
         assert_eq!(
-            rt.state.last_opened.as_deref(),
-            Some("AAPL"),
-            "the click asks for the chart window"
+            rt.state.last_opened, None,
+            "the click selects; only `g` (or the glyph) plots"
         );
         assert!(
             rt.elements()
@@ -2760,5 +2785,67 @@ mod removal_tests {
         rt.frame(0.0);
         assert!(!rt.state.lists[0].contains("AAPL"), "the row was removed");
         assert_eq!(rt.state.pending_removal, None, "the dialog closed");
+    }
+}
+
+#[cfg(test)]
+mod chart_key_tests {
+    use super::*;
+    use rune::{Env, Key, Mods, Runtime};
+
+    #[test]
+    fn g_plots_the_cursored_row_but_nothing_without_a_cursor() {
+        let mut state = State::new(None);
+        request_chart(&mut state);
+        assert_eq!(state.last_opened, None, "no cursor: nothing to plot");
+
+        state.lists[0].table.select("TSLA");
+        request_chart(&mut state);
+        assert_eq!(state.last_opened.as_deref(), Some("TSLA"));
+
+        // A symbol not in the list is ignored.
+        let mut state = State::new(None);
+        state.lists[0].table.select("MISSING");
+        request_chart(&mut state);
+        assert_eq!(state.last_opened, None);
+    }
+
+    #[test]
+    fn g_while_a_dialog_or_rename_is_open_does_nothing() {
+        let mut state = State::new(None);
+        state.lists[0].table.select("AAPL");
+        state.new_chart_open = true;
+        request_chart(&mut state);
+        assert_eq!(state.last_opened, None, "the dialog owns the keys");
+
+        let mut state = State::new(None);
+        state.lists[0].table.select("AAPL");
+        state.renaming = Some((WATCHLIST_KEY.to_string(), TextEdit::new("x")));
+        request_chart(&mut state);
+        assert_eq!(state.last_opened, None, "the rename editor owns the keys");
+    }
+
+    #[test]
+    fn the_g_key_opens_the_selected_rows_chart_through_the_app_key_handler() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.on_key = Some(app_key);
+        rt.frame(0.0);
+        rt.update(|s, _| s.lists[0].table.select("AAPL"));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("g".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.last_opened.as_deref(),
+            Some("AAPL"),
+            "g plotted the selected row"
+        );
     }
 }

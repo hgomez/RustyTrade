@@ -84,19 +84,16 @@ pub fn table(s: &State, k: &Kit) -> El {
             cell(&s.lists[s.active].rows[i], col, &cell_k)
         }
     })
-    .row(|s: &State, i, el| {
-        // A click opens the chart; removal is Delete + confirmation. Rows are keyed
-        // by symbol inside the table; the opacity transition gives them a soft
-        // entrance/exit when symbols are added or removed.
-        let chart_symbol = s.lists[s.active].rows[i].symbol.clone();
-        el.transition(Transition::opacity())
-            .transition_motion(
-                Curve::tween(0.20, Easing::EASE_OUT),
-                Curve::tween(0.18, Easing::EASE_OUT),
-            )
-            .on_press(move |s: &mut State| open_chart(s, chart_symbol.clone()))
+    .row(|_s: &State, _i, el| {
+        // Rows have no click/Enter action of their own: the chart opens with `g`
+        // (or the row-leading glyph). Rows are keyed by symbol inside the table; the
+        // opacity transition gives them a soft entrance/exit when symbols are added
+        // or removed.
+        el.transition(Transition::opacity()).transition_motion(
+            Curve::tween(0.20, Easing::EASE_OUT),
+            Curve::tween(0.18, Easing::EASE_OUT),
+        )
     })
-    .on_open(|s: &mut State, symbol, _| open_chart(s, symbol.to_string()))
     .on_sort(|s: &mut State, col, dir, _| sort_active_rows(s, col, dir))
     .zebra(true)
     .build(s, k)

@@ -15,9 +15,10 @@ from [Yahoo Finance](https://finance.yahoo.com/).
 
 - **Spreadsheet-style watchlist**: sortable columns, resizable columns, zebra rows,
   keyboard navigation — powered by `rune_kit::Table` (virtualised, accessible).
-- **One chart window per symbol**: click a row (or press Return/Space on it) and a
-  dedicated chart window opens for that symbol — click another quote and you get another
-  window; clicking an already-plotted symbol brings its window forward. Each chart has a
+- **One chart window per symbol**: press `g` on the selected (or arrow-navigated)
+  row — or the row-leading chart glyph — and a dedicated chart window opens for
+  that symbol; plotting another quote gives another window; `g` on an
+  already-plotted symbol brings its window forward. Each chart has a
   smoothed close-price line with a gradient area fill (drawn on with an animation when
   data arrives), low/high and range-change footer, drawn on a Rune `canvas`. The
   crosshair snaps to the nearest candle with a halo dot, and the hovered price replaces
@@ -261,8 +262,8 @@ cargo fmt --check
 - **`first frame took … ms (setup …)` at startup** (debug builds only): a per-window
   startup-perf hint. Our `main` does almost nothing before `run` (a warm run shows a
   ~150 ms setup); a multi-second setup is a cold start after a build (page/font caches).
-  The chart window is created hidden and shown on the first row click, so its first
-  frame reports the time since launch. `RUNE_PERF_WARN=0` silences these messages.
+  The chart window is created hidden and shown on the first `g`/glyph press, so its
+  first frame reports the time since launch. `RUNE_PERF_WARN=0` silences these messages.
 - **`Tx::live_only … view built something else`**: means a view text changes on its own
   (clock-derived). Fixed by keeping the status line's last-update time as state set at
   refresh completion; if you add time-dependent view text, derive it from state, not
