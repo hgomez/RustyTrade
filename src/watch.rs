@@ -186,6 +186,8 @@ pub struct State {
     save_error: Option<String>,
     /// Last symbol a click asked to plot (test seam for the chart window forward).
     pub last_opened: Option<String>,
+    /// Last symbol whose news window was asked for (test seam, like `last_opened`).
+    pub last_news: Option<String>,
     /// Set by `on_quit` so a secondary panel's close hook keeps its entry (the app
     /// is quitting, so the panel should reopen on the next launch).
     quitting: bool,
@@ -235,6 +237,7 @@ impl State {
             window_at: None,
             save_error: None,
             last_opened: None,
+            last_news: None,
             quitting: false,
             handle,
         };
@@ -1374,6 +1377,11 @@ fn app_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         request_removal(s);
         return true;
     }
+    // `n` opens the cursored (or first selected) row's news window.
+    if event.key == Key::Text("n".into()) {
+        request_news(s);
+        return true;
+    }
     // `g` plots the cursored (or first selected) row's chart.
     if event.key == Key::Text("g".into()) {
         request_chart(s);
@@ -1408,6 +1416,35 @@ fn request_chart(s: &mut State) {
     if list.contains(&symbol) {
         s.last_opened = Some(symbol.clone());
         chart::open_window_inactive(symbol, s.handle.is_some(), None, None);
+    }
+}
+
+/// `n` on the table: opens the news window of the keyboard cursor's row (the
+/// first selected row otherwise) without taking the focus — the keyboard flow
+/// stays in the panel. Same guards as `g`; headless runs only record the seam.
+fn request_news(s: &mut State) {
+    if s.pending_removal.is_some()
+        || s.new_chart_open
+        || s.workspace_save_open
+        || s.renaming.is_some()
+    {
+        return;
+    }
+    let list = s.active();
+    let symbol = list
+        .table
+        .cursor()
+        .or_else(|| list.table.selected().next())
+        .map(str::to_string);
+    let Some(symbol) = symbol else {
+        return;
+    };
+    if !list.contains(&symbol) {
+        return;
+    }
+    s.last_news = Some(symbol.clone());
+    if s.handle.is_some() {
+        news::open_window(symbol, None, false);
     }
 }
 
@@ -2978,5 +3015,71 @@ mod cursor_tests {
             Some(cursor.as_str()),
             "g works without a prior click"
         );
+    }
+}
+
+#[cfg(test)]
+mod news_key_tests {
+    use super::*;
+    use rune::{Env, Key, Mods, Runtime};
+
+    #[test]
+    fn n_opens_the_cursored_row_but_nothing_without_a_cursor() {
+        let mut state = State::new(None);
+        request_news(&mut state);
+        assert_eq!(state.last_news, None, "no cursor: nothing to open");
+
+        state.lists[0].table.select("TSLA");
+        request_news(&mut state);
+        assert_eq!(state.last_news.as_deref(), Some("TSLA"));
+
+        // A symbol not in the list is ignored.
+        let mut state = State::new(None);
+        state.lists[0].table.select("MISSING");
+        request_news(&mut state);
+        assert_eq!(state.last_news, None);
+    }
+
+    #[test]
+    fn n_while_a_dialog_or_rename_is_open_does_nothing() {
+        let mut state = State::new(None);
+        state.lists[0].table.select("AAPL");
+        state.pending_removal = Some(vec!["AAPL".into()]);
+        request_news(&mut state);
+        assert_eq!(state.last_news, None, "the dialog owns the keys");
+
+        let mut state = State::new(None);
+        state.lists[0].table.select("AAPL");
+        state.renaming = Some((WATCHLIST_KEY.to_string(), TextEdit::new("x")));
+        request_news(&mut state);
+        assert_eq!(state.last_news, None, "the rename editor owns the keys");
+    }
+
+    #[test]
+    fn the_n_key_opens_the_selected_rows_news_through_the_app_key_handler() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll);
+        rt.on_key = Some(app_key);
+        rt.frame(0.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.key(KeyEvent {
+            key: Key::Text("n".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.last_news.as_deref(),
+            Some("^FCHI"),
+            "n opened the cursored row's news"
+        );
+        // The news window itself only opens in a live app (never headless).
+        assert!(news::open_count() == 0, "headless runs open no window");
     }
 }

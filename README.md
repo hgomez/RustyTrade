@@ -89,7 +89,10 @@ from [Yahoo Finance](https://finance.yahoo.com/).
     every list refreshes every 30 s; a dirty list shows a `•` on its tab.
     `Ctrl+S` saves the active list's descriptor, `Ctrl+Shift+S` saves it under a
     new name, `Ctrl+W` closes its tab (never the watchlist), `Ctrl+R` refreshes,
-    `Ctrl+Q` quits (`Cmd` on macOS).
+    `Ctrl+Q` quits (`Cmd` on macOS). The table owns the keyboard from launch:
+    arrows move the row cursor, **`g`** plots the cursored row's chart, **`n`**
+    opens its news window, **Delete** asks to remove it — no click needed, and
+    the chart/news windows open without stealing the focus.
   - **List renaming**: double-click a tab (or *≡ → Rename list*) to rename the
     list in place. Descriptor-backed lists save their file immediately; the
     built-in watchlist's name persists in the workspace; untitled lists are
