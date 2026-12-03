@@ -16,9 +16,9 @@ from [Yahoo Finance](https://finance.yahoo.com/).
 - **Spreadsheet-style watchlist**: sortable columns, resizable columns, zebra rows,
   keyboard navigation — powered by `rune_kit::Table` (virtualised, accessible).
 - **One chart window per symbol**: press `g` on the selected (or arrow-navigated)
-  row — or the row-leading chart glyph — and a dedicated chart window opens for
-  that symbol; plotting another quote gives another window; `g` on an
-  already-plotted symbol brings its window forward. Each chart has a
+  row — or the row-leading chart glyph — and the symbol's chart opens as a **pane
+  of the workspace window** (next to the news panes); plotting another quote adds
+  another pane, and `g` on an already-plotted symbol brings its pane forward. Each chart has a
   smoothed close-price line with a gradient area fill (drawn on with an animation when
   data arrives), low/high and range-change footer, drawn on a Rune `canvas`. The
   crosshair snaps to the nearest candle with a halo dot, and the hovered price replaces

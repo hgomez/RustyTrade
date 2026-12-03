@@ -964,9 +964,14 @@ panes' sub-states):
    secondary panels' panes are session-only until the layout step. Chart
    windows' *News* button queues `news::request_open`, drained by the primary's
    poll.
-2. **Charts as panes** (next): the same treatment for `chart.rs` (candle
-   fetch/poll moves to the host; the overlay menu, drag-select and picker
-   re-route through per-pane actions).
+2. **Charts as panes** (done): the same treatment for `chart.rs` — a
+   `ChartHost` seam (candle fetches land through an `Arc`'d host), a
+   `ChartProject<S>` projector re-routing every interaction (canvas
+   drag-select, crosshair, range picker, custom period, Analysis menu overlay
+   mounted in the host's layer, Escape on the pane root) through the host's
+   state type, with a detached fallback state absorbing events for panes
+   closed mid-interaction. The chart window registry is gone; the standalone
+   `--chart` window keeps its own identity-project view.
 3. **Layout modes per window**: `tabs` (A), `tiled` (B, a `SplitPane` tree),
    `split` (C, columns of tab strips) — a per-panel setting persisted in the
    workspace, defaults from the config file; switching mode re-arranges the
