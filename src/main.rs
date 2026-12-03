@@ -85,6 +85,16 @@ pub struct State {
     pending_lists: Vec<PathBuf>,
     /// Counter for unique untitled list tab keys.
     untitled_lists: u64,
+    /// The workspace these panels belong to, and every saved name (the menu's list).
+    workspace: String,
+    workspaces: Vec<String>,
+    /// A workspace switch in progress: the old name, its panel snapshot, and how many
+    /// chart windows are still closing; `poll` finalizes when everything has closed.
+    switching: Option<WorkspaceSwitch>,
+    /// The *Save workspace as…* dialog: open, with its name input and error.
+    workspace_save_open: bool,
+    workspace_save_input: TextEdit,
+    workspace_save_error: Option<String>,
     /// The *New chart…* dialog: open, with its input and validation error.
     new_chart_open: bool,
     new_chart_input: TextEdit,
@@ -133,6 +143,12 @@ impl State {
             pending_news: Vec::new(),
             pending_lists: Vec::new(),
             untitled_lists: 0,
+            workspace: persist::DEFAULT_WORKSPACE.to_string(),
+            workspaces: vec![persist::DEFAULT_WORKSPACE.to_string()],
+            switching: None,
+            workspace_save_open: false,
+            workspace_save_input: TextEdit::new(""),
+            workspace_save_error: None,
             new_chart_open: false,
             new_chart_input: TextEdit::new(""),
             new_chart_error: None,
@@ -179,14 +195,21 @@ impl State {
         self.lists.iter().map(|l| l.pending).sum()
     }
 
-    /// Restores the state file's watchlist and open lists, and queues its chart and
-    /// news windows (opened by the first `poll`, once the app is running). `None`: no
-    /// state file yet, so the default watchlist applies.
-    fn from_saved(handle: Option<AppHandle<State>>, saved: Option<persist::SavedState>) -> State {
+    /// Restores a workspace's panels and queues its chart/news windows (opened by the
+    /// first `poll`, once the app is running). `None`: no state file yet, so the
+    /// default watchlist applies.
+    fn from_workspace(
+        handle: Option<AppHandle<State>>,
+        workspace: String,
+        saved: Option<persist::Workspace>,
+    ) -> State {
         let Some(saved) = saved else {
-            return State::new(handle);
+            let mut state = State::new(handle);
+            state.workspace = workspace;
+            return state;
         };
         let mut state = State::new(handle);
+        state.workspace = workspace;
         state.lists[0] = List::watchlist(saved.watchlist);
         state.pending_charts = saved.charts.clone();
         state.pending_lists = saved
@@ -496,6 +519,119 @@ fn close_list(s: &mut State, key: &str) {
     s.lists_dirty = true;
 }
 
+/// A workspace switch in progress: which workspace we leave, its panel snapshot, the
+/// workspace we enter, and how many chart windows are still closing. Finalized by
+/// `poll` once every old chart/news window has closed (their close hooks must not
+/// touch the new workspace's state-file entries).
+struct WorkspaceSwitch {
+    old_name: String,
+    snapshot: persist::Workspace,
+    to: String,
+    closing: usize,
+}
+
+/// Switches to workspace `name`: snapshots the current panels into the old slot and
+/// closes every chart/news window (the panels reload through `poll`).
+fn start_workspace_switch(s: &mut State, name: String) {
+    let snapshot = persist::load_active()
+        .map(|(_, workspace)| workspace)
+        .unwrap_or_default();
+    let target = persist::workspace(&name).unwrap_or_default();
+    begin_workspace_switch(s, name, snapshot, target);
+}
+
+/// The pure body of [`start_workspace_switch`] (explicit snapshot and target, so
+/// headless tests never touch the state file).
+fn begin_workspace_switch(
+    s: &mut State,
+    name: String,
+    snapshot: persist::Workspace,
+    target: persist::Workspace,
+) {
+    if s.switching.is_some() || name == s.workspace {
+        return;
+    }
+    let closing = s.charts.len() + news::close_all();
+    s.charts.clear();
+    s.switching = Some(WorkspaceSwitch {
+        old_name: s.workspace.clone(),
+        snapshot,
+        to: name,
+        closing,
+    });
+    s.lists[0] = List::watchlist(target.watchlist);
+    s.active = 0;
+    s.pending_lists = target
+        .sheets
+        .iter()
+        .map(|sheet| PathBuf::from(&sheet.path))
+        .collect();
+    s.pending_charts = target.charts;
+    s.pending_news = target
+        .news
+        .iter()
+        .map(|news| (news.symbol.clone(), news.window))
+        .collect();
+    // Add flows and dialogs target the lists being left behind: drop them.
+    s.input = TextEdit::new("");
+    s.verifying.clear();
+    s.suggestions = None;
+    s.menu = None;
+    s.refresh_due = true;
+}
+
+/// Completes a switch once every old chart/news window has closed: writes the old
+/// workspace's snapshot back (the closing windows' hooks have been deleting from it)
+/// and makes the target workspace active.
+fn finish_workspace_switch(s: &mut State) {
+    let Some(switch) = s.switching.take() else {
+        return;
+    };
+    if s.handle.is_some() {
+        let result = persist::upsert_workspace(&switch.old_name, switch.snapshot)
+            .and_then(|()| persist::set_active_workspace(&switch.to));
+        s.save_error = result.err();
+        s.workspaces = persist::workspace_names();
+    }
+    s.workspace = switch.to;
+}
+
+/// The *Save workspace as…* dialog's action: copies the current panels to `name`.
+fn save_workspace_named(s: &mut State) {
+    let name = s.workspace_save_input.text.trim().to_string();
+    if name.is_empty() {
+        s.workspace_save_error = Some("Enter a workspace name".into());
+        return;
+    }
+    if name == s.workspace {
+        s.workspace_save_error = Some(format!("'{name}' is the current workspace"));
+        return;
+    }
+    if s.handle.is_none() {
+        // Headless tests: accept without touching the state file.
+        s.workspace_save_open = false;
+        s.workspace_save_input = TextEdit::new("");
+        s.workspace_save_error = None;
+        if !s.workspaces.contains(&name) {
+            s.workspaces.push(name);
+            s.workspaces.sort();
+        }
+        return;
+    }
+    let snapshot = persist::load_active()
+        .map(|(_, workspace)| workspace)
+        .unwrap_or_default();
+    match persist::upsert_workspace(&name, snapshot) {
+        Ok(()) => {
+            s.workspace_save_open = false;
+            s.workspace_save_input = TextEdit::new("");
+            s.workspace_save_error = None;
+            s.workspaces = persist::workspace_names();
+        }
+        Err(error) => s.workspace_save_error = Some(error),
+    }
+}
+
 /// Saves the active list to its descriptor (an unsaved list asks where).
 fn save_active(s: &mut State, tx: &mut Tx) {
     match s.active().path.clone() {
@@ -602,6 +738,16 @@ fn start_refresh(s: &mut State) {
 fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
 
+    // A workspace switch finalizes once every old chart/news window has closed; the
+    // new panels only open afterwards (they must write to the new active workspace).
+    if let Some(switch) = &mut s.switching {
+        let drained = persist::take_closed_charts().len();
+        switch.closing = switch.closing.saturating_sub(drained);
+        if switch.closing == 0 && news::open_count() == 0 {
+            finish_workspace_switch(s);
+            changed = true;
+        }
+    }
     // Chart windows restored from the state file open once, after launch.
     if !s.pending_charts.is_empty() {
         let pending = std::mem::take(&mut s.pending_charts);
@@ -819,7 +965,7 @@ fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_press(|s: &mut State| s.open_menu = !s.open_menu)
         .build(k)
         .key("menu-app-trigger");
-    Menu::new("menu-app")
+    let mut menu = Menu::new("menu-app")
         .trigger(trigger)
         .placement(Placement::BottomEnd)
         .open(open)
@@ -854,17 +1000,47 @@ fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     let key = s.active_key();
                     close_list(s, &key);
                 }),
-        )
-        .separator()
-        .item(
-            MenuItem::new("Quit RustyTrade")
-                .shortcut("Ctrl+Q")
-                .on_select_tx(|s: &mut State, tx: &mut Tx| {
+        );
+    // Workspaces: one item per other saved workspace, then save-as.
+    for name in s.workspaces.clone() {
+        if name != s.workspace {
+            let open_name = name.clone();
+            menu = menu.item(MenuItem::new(format!("Open workspace: {name}")).on_select(
+                move |s: &mut State| {
                     s.open_menu = false;
-                    tx.quit();
-                }),
-        )
-        .build(k, layer)
+                    start_workspace_switch(s, open_name.clone());
+                },
+            ));
+            menu = menu.item(
+                MenuItem::new(format!("Delete workspace: {name}")).on_select(
+                    move |s: &mut State| {
+                        s.open_menu = false;
+                        if let Err(error) = persist::delete_workspace(&name) {
+                            s.save_error = Some(error);
+                        }
+                        s.workspaces = persist::workspace_names();
+                    },
+                ),
+            );
+        }
+    }
+    menu = menu.item(
+        MenuItem::new("Save workspace as…").on_select(|s: &mut State| {
+            s.open_menu = false;
+            s.workspace_save_open = true;
+            s.workspace_save_input = TextEdit::new("");
+            s.workspace_save_error = None;
+        }),
+    );
+    menu = menu.separator().item(
+        MenuItem::new("Quit RustyTrade")
+            .shortcut("Ctrl+Q")
+            .on_select_tx(|s: &mut State, tx: &mut Tx| {
+                s.open_menu = false;
+                tx.quit();
+            }),
+    );
+    menu.build(k, layer)
 }
 
 /// App-level shortcuts: Ctrl+Q quits, Ctrl+R refreshes, Ctrl+S saves the active list,
@@ -1137,6 +1313,41 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         dialog.build(&k, &mut layer);
     }
 
+    if s.workspace_save_open {
+        let field = text_input(&s.workspace_save_input, k.ty.body)
+            .key("workspace-save-input")
+            .label("Name")
+            .placeholder("Workspace name (e.g. Swing)", k.c.text_faint)
+            .color(k.c.text_base)
+            .grow(1.0)
+            .h(36.0)
+            .padding(10.0)
+            .radius(k.radius.md)
+            .fill(k.c.bg_base)
+            .on_edit(|s: &mut State| &mut s.workspace_save_input)
+            .on_submit(|s: &mut State, _| save_workspace_named(s));
+        let save = Button::new("Save workspace")
+            .variant(ButtonVariant::Submit)
+            .on_press(save_workspace_named)
+            .build(&k)
+            .key("workspace-save-add");
+        let mut form = row().w_full().gap(8.0).child(field).child(save);
+        if let Some(error) = &s.workspace_save_error {
+            form = form.child(
+                text(error.clone())
+                    .font(k.ty.text_small)
+                    .color(k.c.danger.fg),
+            );
+        }
+        Dialog::new("workspace-save", "Save workspace as")
+            .description("Copy the current panels to a named workspace")
+            .fit()
+            .open(true)
+            .on_close(|s: &mut State| s.workspace_save_open = false)
+            .child(form.padding(16.0))
+            .build(&k, &mut layer);
+    }
+
     root(body, layer)
 }
 
@@ -1228,7 +1439,12 @@ fn main() {
     if !is_headless(&args) {
         config::ensure_default_file();
     }
-    let saved = persist::load();
+    let (workspace_name, saved_workspace) = persist::load_active().unwrap_or_else(|| {
+        (
+            persist::DEFAULT_WORKSPACE.to_string(),
+            persist::Workspace::default(),
+        )
+    });
     let mut spec = AppSpec::new("RustyTrade", (1080.0, 640.0), || unreachable!(), view);
     spec.poll = Some(poll);
     spec.on_key = Some(app_key);
@@ -1238,15 +1454,24 @@ fn main() {
             .on_window_geometry(app_geometry)
             .on_quit(app_quit),
     );
-    if let Some(window) = saved.as_ref().and_then(|saved| saved.watchlist_window)
+    if let Some(window) = saved_workspace.watchlist_window
         && !window.is_unset()
     {
         app = app.window_placement(window.as_placement());
     }
     let own_handle = app.handle();
     let init_own = own_handle.clone();
-    app.init(move || State::from_saved(Some(init_own), saved))
-        .run();
+    let init_name = workspace_name;
+    let init_saved = Some(saved_workspace);
+    let init_names = persist::workspace_names();
+    app.init(move || {
+        let mut state = State::from_workspace(Some(init_own), init_name, init_saved);
+        if !init_names.is_empty() {
+            state.workspaces = init_names;
+        }
+        state
+    })
+    .run();
     let _ = own_handle;
 }
 
@@ -1503,8 +1728,8 @@ mod tests {
     }
 
     #[test]
-    fn from_saved_restores_the_watchlist_lists_and_queues_charts() {
-        let saved = persist::SavedState {
+    fn from_workspace_restores_the_watchlist_lists_and_queues_charts() {
+        let saved = persist::Workspace {
             watchlist: vec!["TSLA".into(), "AAPL".into()],
             charts: vec![
                 persist::SavedChart {
@@ -1530,9 +1755,9 @@ mod tests {
             sheets: vec![persist::SavedSheet {
                 path: "/tmp/crypto.yaml".into(),
             }],
-            ..persist::SavedState::default()
+            ..persist::Workspace::default()
         };
-        let state = State::from_saved(None, Some(saved));
+        let state = State::from_workspace(None, "Default".into(), Some(saved));
         let symbols: Vec<String> = state.lists[0].symbols();
         assert_eq!(symbols, vec!["AAPL", "TSLA"], "restored and sorted");
         assert!(state.refresh_due, "the initial fetch still runs");
@@ -1558,8 +1783,9 @@ mod tests {
     }
 
     #[test]
-    fn from_saved_keeps_an_emptied_watchlist_empty() {
-        let state = State::from_saved(None, Some(persist::SavedState::default()));
+    fn from_workspace_keeps_an_emptied_watchlist_empty() {
+        let state =
+            State::from_workspace(None, "Default".into(), Some(persist::Workspace::default()));
         assert!(
             state.lists[0].rows.is_empty(),
             "no fallback to the defaults"
@@ -1569,8 +1795,8 @@ mod tests {
     }
 
     #[test]
-    fn from_saved_without_a_file_uses_the_default_watchlist() {
-        let state = State::from_saved(None, None);
+    fn from_workspace_without_a_file_uses_the_default_watchlist() {
+        let state = State::from_workspace(None, "Default".into(), None);
         assert_eq!(state.lists[0].rows.len(), DEFAULT_WATCHLIST.len());
         assert!(state.pending_charts.is_empty());
     }
@@ -1973,5 +2199,158 @@ mod tests {
             "the row was removed"
         );
         assert!(rt.state.menu.is_none(), "the menu closed");
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn a_workspace_switch_replaces_the_panels_and_finalizes() {
+        let mut state = State::new(None);
+        state.input = TextEdit::new("aapl");
+        let snapshot = persist::Workspace {
+            watchlist: vec!["MSFT".into()],
+            ..persist::Workspace::default()
+        };
+        let target = persist::Workspace {
+            watchlist: vec!["TSLA".into()],
+            charts: vec![persist::SavedChart {
+                symbol: "NVDA".into(),
+                window: persist::WindowBox::default(),
+                range_index: Some(3),
+                custom: None,
+                analysis: None,
+            }],
+            sheets: vec![persist::SavedSheet {
+                path: "/tmp/crypto.yaml".into(),
+            }],
+            ..persist::Workspace::default()
+        };
+
+        begin_workspace_switch(&mut state, "Swing".into(), snapshot, target);
+        assert_eq!(state.workspace, "Default", "the switch finalizes later");
+        assert_eq!(state.lists[0].symbols(), vec!["TSLA"]);
+        assert_eq!(state.active, 0);
+        assert_eq!(
+            state
+                .pending_charts
+                .iter()
+                .map(|c| c.symbol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["NVDA"]
+        );
+        assert_eq!(
+            state
+                .pending_lists
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["/tmp/crypto.yaml"]
+        );
+        assert!(state.refresh_due, "the new watchlist is fetched");
+        assert!(state.input.text.is_empty(), "the add flow was dropped");
+        assert!(state.switching.is_some());
+
+        // With no chart/news windows open (headless), the next poll finalizes.
+        poll(&mut state, 0.0, &mut Tx::default());
+        assert_eq!(state.workspace, "Swing");
+        assert!(state.switching.is_none(), "finalized");
+        assert!(state.save_error.is_none(), "headless runs never write");
+    }
+
+    #[test]
+    fn a_switch_to_the_current_workspace_is_a_no_op() {
+        let mut state = State::new(None);
+        state.refresh_due = false;
+        begin_workspace_switch(
+            &mut state,
+            "Default".into(),
+            persist::Workspace::default(),
+            persist::Workspace::default(),
+        );
+        assert!(state.switching.is_none());
+        assert!(!state.refresh_due);
+    }
+
+    #[test]
+    fn save_workspace_as_validates_and_updates_the_listing() {
+        let mut state = State::new(None);
+        state.workspace_save_open = true;
+
+        state.workspace_save_input = TextEdit::new("  ");
+        save_workspace_named(&mut state);
+        assert!(state.workspace_save_error.is_some(), "empty name rejected");
+        assert!(state.workspace_save_open, "the dialog stays");
+
+        state.workspace_save_input = TextEdit::new("Default");
+        save_workspace_named(&mut state);
+        assert!(
+            state.workspace_save_error.is_some(),
+            "the current workspace is rejected"
+        );
+
+        state.workspace_save_input = TextEdit::new("Swing");
+        save_workspace_named(&mut state);
+        assert!(!state.workspace_save_open, "accepted");
+        assert_eq!(state.workspace_save_error, None);
+        assert_eq!(state.workspaces, vec!["Default", "Swing"], "listed sorted");
+    }
+
+    #[test]
+    fn the_app_menu_lists_the_workspace_actions() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.workspaces = vec!["Default".into(), "Swing".into()];
+            s.open_menu = true;
+        });
+        rt.frame(0.0);
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        for expected in [
+            "Open workspace: Swing",
+            "Delete workspace: Swing",
+            "Save workspace as\u{2026}",
+        ] {
+            assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn the_workspace_save_dialog_opens_from_the_menu_and_saves() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("menu-app-trigger").expect("the app menu trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        // Items: Refresh(0), Save(1), Save as(2), Close(3), Save workspace as(4),
+        // Quit(5) (the default state has no other workspaces, so no open/delete items).
+        let (x, y) = rt
+            .find("menu-app-item4")
+            .expect("the Save workspace as… item");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.workspace_save_open, "the dialog opened");
+        assert!(!rt.state.open_menu, "the menu closed");
     }
 }

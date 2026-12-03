@@ -9,12 +9,13 @@
 //! launch. A process-global registry of open symbols keeps repeated opens from
 //! clobbering the saved geometry with a default entry.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rune::tok::type_;
 use rune::{
-    App, AppHandle, AppSpec, Cx, El, Icon, Tx, WindowGeometry, WindowPlacement, col, row, text,
+    App, AppHandle, AppSpec, Cx, El, Icon, Tx, WindowGeometry, WindowHandle, WindowPlacement, col,
+    row, text,
 };
 use rune_kit::{Button, Kit};
 
@@ -31,7 +32,10 @@ const PLACEMENT_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Symbols whose news window is currently open (process-wide, all apps). Guards the
 /// state-file upsert at open time: an already-open window manages its own entry.
-static OPEN_NEWS: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+/// The open news windows by symbol (their handles, so a workspace switch can close
+/// them; the symbols double as the "already open" check).
+static OPEN_NEWS: std::sync::Mutex<Option<HashMap<String, WindowHandle>>> =
+    std::sync::Mutex::new(None);
 
 /// The newspaper glyph shown at the start of each quote-sheet row; pressing it opens
 /// the symbol's news window (stroke-only SVG in the house icon style, like Rune's
@@ -44,9 +48,24 @@ pub static NEWS_ICON: Icon = Icon {
 };
 
 /// Runs `f` over the registry of open news-window symbols.
-fn with_open<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
+fn with_open<R>(f: impl FnOnce(&mut HashMap<String, WindowHandle>) -> R) -> R {
     let mut guard = OPEN_NEWS.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(HashSet::new))
+    f(guard.get_or_insert_with(HashMap::new))
+}
+
+/// Closes every open news window (a workspace switch); returns how many were open.
+pub fn close_all() -> usize {
+    let handles = with_open(std::mem::take);
+    for (symbol, handle) in &handles {
+        handle.close();
+        let _ = symbol;
+    }
+    handles.len()
+}
+
+/// How many news windows are open (workspace switches wait for them to close).
+pub fn open_count() -> usize {
+    with_open(|open| open.len())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,7 +196,6 @@ impl NewsState {
 
 /// Saves the window's placement to the state file, debounced through `poll`.
 fn news_placement(s: &mut NewsState, placement: WindowPlacement, tx: &mut Tx) -> bool {
-    with_open(|open| open.insert(s.symbol.clone()));
     s.window = Some(persist::WindowBox::from_placement(&placement));
     if s.window_at.is_none() {
         s.window_at = Some(Instant::now());
@@ -276,7 +294,7 @@ fn app_for(symbol: &str, persist_state: bool) -> App<NewsState> {
 /// state file gains an entry — with the restored placement if one is given — so the
 /// window survives relaunches.
 pub fn open_window(symbol: String, placement: Option<persist::WindowBox>) {
-    if with_open(|open| open.contains(&symbol)) {
+    if with_open(|open| open.contains_key(&symbol)) {
         return; // already open; its own app keeps the state-file entry current
     }
     let key = format!("news-{symbol}");
@@ -292,7 +310,8 @@ pub fn open_window(symbol: String, placement: Option<persist::WindowBox>) {
             spec.options.physical_size = Some((window.size[0], window.size[1]));
         }
     }
-    rune::open_window(spec);
+    let handle = rune::open_window(spec);
+    with_open(|open| open.insert(symbol.clone(), handle));
     if let Err(error) = persist::upsert_news(&symbol, placement.unwrap_or_default()) {
         eprintln!("rustytrade: {error}");
     }

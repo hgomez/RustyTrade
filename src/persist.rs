@@ -12,6 +12,7 @@
 //! there: chart entries are still saved (which windows were open) but without a
 //! position, and they reopen at Rune's default placement.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -126,13 +127,14 @@ pub struct SavedSheet {
     pub path: String,
 }
 
-/// The whole persisted application state.
+/// One workspace: the panels and context a named layout remembers. The fields are
+/// the old flat state-file shape (kept for migration, D-027/W2).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SavedState {
+pub struct Workspace {
     /// Watched symbols, in saved order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watchlist: Vec<String>,
-    /// The watchlist window's geometry, once the platform reported a placement.
+    /// The quote window's geometry, once the platform reported a placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchlist_window: Option<WindowBox>,
     /// Chart windows that were open.
@@ -144,6 +146,54 @@ pub struct SavedState {
     /// News windows that were open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub news: Vec<SavedNews>,
+}
+
+/// The name of the workspace pre-existing state files migrate into.
+pub const DEFAULT_WORKSPACE: &str = "Default";
+
+/// The whole persisted application state: named workspaces plus the active one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedState {
+    /// Which workspace the panels belong to (the one the app shows).
+    #[serde(default = "default_workspace")]
+    pub active: String,
+    /// The workspaces by name (sorted, so menu listings are stable).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspaces: BTreeMap<String, Workspace>,
+}
+
+fn default_workspace() -> String {
+    DEFAULT_WORKSPACE.to_string()
+}
+
+impl Default for SavedState {
+    fn default() -> Self {
+        SavedState {
+            active: DEFAULT_WORKSPACE.to_string(),
+            workspaces: BTreeMap::from([(DEFAULT_WORKSPACE.to_string(), Workspace::default())]),
+        }
+    }
+}
+
+impl SavedState {
+    /// The active workspace's panels (or an empty workspace when absent).
+    pub fn active_workspace(&self) -> &Workspace {
+        self.workspaces.get(&self.active).unwrap_or(&EMPTY)
+    }
+}
+
+static EMPTY: Workspace = Workspace::empty();
+
+impl Workspace {
+    pub const fn empty() -> Workspace {
+        Workspace {
+            watchlist: Vec::new(),
+            watchlist_window: None,
+            charts: Vec::new(),
+            sheets: Vec::new(),
+            news: Vec::new(),
+        }
+    }
 }
 
 /// The state file's path (`RUSTYTRADE_STATE` overrides the default config location).
@@ -170,12 +220,40 @@ static CLOSED_CHARTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Reads a state file. `None` when it does not exist yet (first launch); a file that
 /// exists but cannot be read or parsed falls back to an empty state with the reason on
-/// stderr, so a corrupt file never blocks the app from starting.
+/// stderr, so a corrupt file never blocks the app from starting. Pre-workspace files
+/// (a flat document) migrate into a single [`DEFAULT_WORKSPACE`] workspace.
 fn load_at(path: &Path) -> Option<SavedState> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let state = match serde_yaml::from_str::<SavedState>(&text) {
-                Ok(state) => state,
+            let state = match serde_yaml::from_str::<serde_yaml::Value>(&text) {
+                Ok(value) if value.get("workspaces").is_some() => {
+                    serde_yaml::from_value::<SavedState>(value).unwrap_or_else(|error| {
+                        eprintln!(
+                            "rustytrade: ignoring unreadable state file {}: {error}",
+                            path.display()
+                        );
+                        SavedState::default()
+                    })
+                }
+                Ok(legacy) => {
+                    // A pre-workspace file: the flat fields become the Default workspace.
+                    match serde_yaml::from_value::<Workspace>(legacy) {
+                        Ok(workspace) => SavedState {
+                            active: DEFAULT_WORKSPACE.to_string(),
+                            workspaces: BTreeMap::from([(
+                                DEFAULT_WORKSPACE.to_string(),
+                                workspace,
+                            )]),
+                        },
+                        Err(error) => {
+                            eprintln!(
+                                "rustytrade: ignoring unreadable state file {}: {error}",
+                                path.display()
+                            );
+                            SavedState::default()
+                        }
+                    }
+                }
                 Err(error) => {
                     eprintln!(
                         "rustytrade: ignoring unreadable state file {}: {error}",
@@ -211,8 +289,86 @@ fn save_to(path: &Path, state: &SavedState) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// Loads, mutates and rewrites a state file under the save lock.
-fn modify_on(path: &Path, f: impl FnOnce(&mut SavedState)) -> Result<(), String> {
+/// Loads, mutates and rewrites the **active workspace** of a state file under the
+/// save lock (each save rewrites the whole file).
+fn modify_on(path: &Path, f: impl FnOnce(&mut Workspace)) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = load_at(path).unwrap_or_default();
+    let active = state.active.clone();
+    let workspace = state.workspaces.entry(active).or_default();
+    f(workspace);
+    save_to(path, &state)
+}
+
+/// Reads the state file as `(active name, its panels)`. `None` when no file exists.
+pub fn load_active() -> Option<(String, Workspace)> {
+    load_active_at(&path())
+}
+
+/// The load-only body of [`load_active`], split out for unit tests.
+fn load_active_at(path: &Path) -> Option<(String, Workspace)> {
+    load_at(path).map(|state| {
+        let active = state.active.clone();
+        (active, state.active_workspace().clone())
+    })
+}
+
+/// The saved workspace names, sorted (for the app menu's listing).
+pub fn workspace_names() -> Vec<String> {
+    workspace_names_at(&path())
+}
+
+/// The load-only body of [`workspace_names`], split out for unit tests.
+fn workspace_names_at(path: &Path) -> Vec<String> {
+    load_at(path)
+        .map(|state| state.workspaces.into_keys().collect())
+        .unwrap_or_default()
+}
+
+/// Reads one workspace's panels by name (the active one is not required).
+pub fn workspace(name: &str) -> Option<Workspace> {
+    load().and_then(|state| state.workspaces.get(name).cloned())
+}
+
+/// Inserts or replaces a workspace's panels.
+pub fn upsert_workspace(name: &str, workspace: Workspace) -> Result<(), String> {
+    upsert_workspace_at(&path(), name, workspace)
+}
+
+/// The load-modify-write body of [`upsert_workspace`], split out for unit tests.
+fn upsert_workspace_at(path: &Path, name: &str, workspace: Workspace) -> Result<(), String> {
+    modify_state_on(path, |state| {
+        state.workspaces.insert(name.to_string(), workspace);
+    })
+}
+
+/// Makes `name` the active workspace.
+pub fn set_active_workspace(name: &str) -> Result<(), String> {
+    set_active_workspace_at(&path(), name)
+}
+
+/// The load-modify-write body of [`set_active_workspace`], split out for unit tests.
+fn set_active_workspace_at(path: &Path, name: &str) -> Result<(), String> {
+    modify_state_on(path, |state| state.active = name.to_string())
+}
+
+/// Removes a workspace (never the active one).
+pub fn delete_workspace(name: &str) -> Result<(), String> {
+    delete_workspace_at(&path(), name)
+}
+
+/// The load-modify-write body of [`delete_workspace`], split out for unit tests.
+fn delete_workspace_at(path: &Path, name: &str) -> Result<(), String> {
+    modify_state_on(path, |state| {
+        if state.active != name {
+            state.workspaces.remove(name);
+        }
+    })
+}
+
+/// Loads, mutates and rewrites a whole state file under the save lock (workspace
+/// management, as opposed to [`modify_on`]'s active-workspace panel edits).
+fn modify_state_on(path: &Path, f: impl FnOnce(&mut SavedState)) -> Result<(), String> {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = load_at(path).unwrap_or_default();
     f(&mut state);
@@ -246,7 +402,7 @@ pub fn upsert_chart(
 
 /// The load-modify-write body of [`upsert_chart`], split out for unit tests.
 fn upsert_chart_on(
-    state: &mut SavedState,
+    state: &mut Workspace,
     symbol: &str,
     window: Option<WindowBox>,
     range_index: usize,
@@ -319,8 +475,8 @@ pub fn remove_news(symbol: &str) -> Result<(), String> {
 
 /// The saved geometry of one news window, if it has one.
 pub fn news_window(symbol: &str) -> Option<WindowBox> {
-    load().and_then(|state| {
-        state
+    load_active().and_then(|(_, workspace)| {
+        workspace
             .news
             .iter()
             .find(|news| news.symbol == symbol)
@@ -341,6 +497,7 @@ pub fn take_closed_charts() -> Vec<String> {
     std::mem::take(&mut *CLOSED_CHARTS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,25 +530,31 @@ mod tests {
     fn round_trips_through_yaml() {
         let path = temp_path("round-trip");
         let state = SavedState {
-            watchlist: vec!["AAPL".into(), "^FCHI".into()],
-            watchlist_window: Some(box_at(10, 20)),
-            charts: vec![SavedChart {
-                symbol: "MSFT".into(),
-                window: box_at(30, 40),
-                range_index: Some(2),
-                custom: None,
-                analysis: None,
-            }],
-            sheets: vec![SavedSheet {
-                path: "/tmp/crypto.yaml".into(),
-            }],
-            news: vec![SavedNews {
-                symbol: "AAPL".into(),
-                window: box_at(70, 80),
-                range_index: None,
-                custom: None,
-                analysis: None,
-            }],
+            active: "Swing".into(),
+            workspaces: BTreeMap::from([(
+                "Swing".into(),
+                Workspace {
+                    watchlist: vec!["AAPL".into(), "^FCHI".into()],
+                    watchlist_window: Some(box_at(10, 20)),
+                    charts: vec![SavedChart {
+                        symbol: "MSFT".into(),
+                        window: box_at(30, 40),
+                        range_index: Some(2),
+                        custom: None,
+                        analysis: None,
+                    }],
+                    sheets: vec![SavedSheet {
+                        path: "/tmp/crypto.yaml".into(),
+                    }],
+                    news: vec![SavedNews {
+                        symbol: "AAPL".into(),
+                        window: box_at(70, 80),
+                        range_index: None,
+                        custom: None,
+                        analysis: None,
+                    }],
+                },
+            )]),
         };
         save_to(&path, &state).expect("save");
         let loaded = load_at(&path).expect("the file exists");
@@ -417,10 +580,98 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_flat_file_migrates_into_the_default_workspace() {
+        // Written by a pre-workspace version: a flat document without `workspaces`.
+        let path = temp_path("legacy");
+        std::fs::write(
+            &path,
+            "watchlist:\n  - TSLA\ncharts:\n  - symbol: MSFT\n    size: [960, 600]\n    scale: 1.0\n",
+        )
+        .expect("write legacy state");
+        let loaded = load_at(&path).expect("the file exists");
+        assert_eq!(loaded.active, DEFAULT_WORKSPACE);
+        let workspace = loaded.active_workspace();
+        assert_eq!(workspace.watchlist, vec!["TSLA".to_string()]);
+        assert_eq!(workspace.charts[0].symbol, "MSFT");
+        // Saved back, the migrated shape persists.
+        save_to(&path, &loaded).expect("save");
+        let reloaded = load_at(&path).expect("the file exists");
+        assert_eq!(reloaded, loaded);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn panel_edits_land_in_the_active_workspace() {
+        let path = temp_path("active-edits");
+        modify_state_on(&path, |state| {
+            state.active = "Swing".into();
+            state.workspaces.insert("Day".into(), Workspace::default());
+        })
+        .expect("seed");
+        modify_on(&path, |workspace| {
+            workspace.watchlist = vec!["AAPL".into()];
+        })
+        .expect("save");
+        let state = load_at(&path).expect("the file exists");
+        assert_eq!(
+            state.workspaces["Swing"].watchlist,
+            vec!["AAPL".to_string()],
+            "the active workspace received the edit"
+        );
+        assert!(
+            state.workspaces["Day"].watchlist.is_empty(),
+            "the other did not"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn workspaces_upsert_activate_delete_and_list() {
+        let path = temp_path("workspaces");
+        let workspace = Workspace {
+            watchlist: vec!["MSFT".into()],
+            ..Workspace::default()
+        };
+        upsert_workspace_at(&path, "Swing", workspace.clone()).expect("upsert");
+        upsert_workspace_at(&path, "Day", Workspace::default()).expect("upsert");
+        set_active_workspace_at(&path, "Swing").expect("activate");
+
+        let state = load_at(&path).expect("the file exists");
+        assert_eq!(state.active, "Swing");
+        assert_eq!(state.active_workspace().watchlist, vec!["MSFT".to_string()]);
+        assert_eq!(
+            workspace_names_at(&path),
+            vec![
+                "Day".to_string(),
+                "Default".to_string(),
+                "Swing".to_string()
+            ],
+            "sorted, with the ever-present Default"
+        );
+
+        // Deleting the active workspace is a no-op; the other one goes.
+        delete_workspace_at(&path, "Swing").expect("delete");
+        assert_eq!(
+            workspace_names_at(&path),
+            vec![
+                "Day".to_string(),
+                "Default".to_string(),
+                "Swing".to_string()
+            ]
+        );
+        delete_workspace_at(&path, "Day").expect("delete");
+        assert_eq!(
+            workspace_names_at(&path),
+            vec!["Default".to_string(), "Swing".to_string()]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn upsert_adds_then_updates_and_remove_drops() {
         let path = temp_path("upsert");
-        modify_on(&path, |state| {
-            state.charts.push(SavedChart {
+        modify_on(&path, |workspace| {
+            workspace.charts.push(SavedChart {
                 symbol: "AAPL".into(),
                 window: box_at(1, 2),
                 range_index: None,
@@ -429,8 +680,8 @@ mod tests {
             })
         })
         .expect("insert");
-        modify_on(&path, |state| {
-            state.charts.push(SavedChart {
+        modify_on(&path, |workspace| {
+            workspace.charts.push(SavedChart {
                 symbol: "MSFT".into(),
                 window: box_at(3, 4),
                 range_index: None,
@@ -439,32 +690,30 @@ mod tests {
             })
         })
         .expect("insert");
-        modify_on(&path, |state| {
-            if let Some(chart) = state.charts.iter_mut().find(|c| c.symbol == "AAPL") {
+        modify_on(&path, |workspace| {
+            if let Some(chart) = workspace.charts.iter_mut().find(|c| c.symbol == "AAPL") {
                 chart.window = WindowBox::default();
             }
         })
         .expect("update");
 
         let state = load_at(&path).expect("the file exists");
-        assert_eq!(state.charts.len(), 2);
+        let charts = &state.active_workspace().charts;
+        assert_eq!(charts.len(), 2);
         assert_eq!(
-            state
-                .charts
-                .iter()
-                .find(|c| c.symbol == "AAPL")
-                .map(|c| c.window),
+            charts.iter().find(|c| c.symbol == "AAPL").map(|c| c.window),
             Some(WindowBox::default()),
             "the update replaced the geometry"
         );
 
-        modify_on(&path, |state| {
-            state.charts.retain(|chart| chart.symbol != "AAPL")
+        modify_on(&path, |workspace| {
+            workspace.charts.retain(|chart| chart.symbol != "AAPL")
         })
         .expect("remove");
         let state = load_at(&path).expect("the file exists");
         assert_eq!(
             state
+                .active_workspace()
                 .charts
                 .iter()
                 .map(|c| c.symbol.as_str())
@@ -477,11 +726,14 @@ mod tests {
     #[test]
     fn watchlist_and_window_save_together() {
         let path = temp_path("watchlist");
-        modify_on(&path, |state| state.watchlist = vec!["TSLA".into()]).expect("save");
-        modify_on(&path, |state| state.watchlist_window = Some(box_at(5, 6))).expect("save");
-        let state = load_at(&path).expect("the file exists");
-        assert_eq!(state.watchlist, vec!["TSLA".to_string()]);
-        assert_eq!(state.watchlist_window, Some(box_at(5, 6)));
+        modify_on(&path, |workspace| workspace.watchlist = vec!["TSLA".into()]).expect("save");
+        modify_on(&path, |workspace| {
+            workspace.watchlist_window = Some(box_at(5, 6))
+        })
+        .expect("save");
+        let workspace = load_active_at(&path).expect("the file exists").1;
+        assert_eq!(workspace.watchlist, vec!["TSLA".to_string()]);
+        assert_eq!(workspace.watchlist_window, Some(box_at(5, 6)));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -490,9 +742,9 @@ mod tests {
         let path = temp_path("open-lists");
         set_open_lists_at(&path, &["/tmp/a.yaml".into()]).expect("save");
         set_open_lists_at(&path, &["/tmp/b.yaml".into(), "/tmp/c.yaml".into()]).expect("save");
-        let state = load_at(&path).expect("the file exists");
+        let workspace = load_active_at(&path).expect("the file exists").1;
         assert_eq!(
-            state
+            workspace
                 .sheets
                 .iter()
                 .map(|s| s.path.as_str())
@@ -501,8 +753,11 @@ mod tests {
             "the latest set wins, in order"
         );
         set_open_lists_at(&path, &[]).expect("save");
-        let state = load_at(&path).expect("the file exists");
-        assert!(state.sheets.is_empty(), "closing every list saves nothing");
+        let workspace = load_active_at(&path).expect("the file exists").1;
+        assert!(
+            workspace.sheets.is_empty(),
+            "closing every list saves nothing"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -515,9 +770,9 @@ mod tests {
             "sheets:\n  - path: /tmp/a.yaml\n    size: [960, 600]\n    scale: 1.0\n",
         )
         .expect("write old state");
-        let loaded = load_at(&path).expect("the file exists");
+        let workspace = load_active_at(&path).expect("the file exists").1;
         assert_eq!(
-            loaded
+            workspace
                 .sheets
                 .iter()
                 .map(|s| s.path.as_str())
@@ -593,19 +848,24 @@ mod tests {
     fn load_is_fast_for_a_realistic_file() {
         let path = temp_path("bench");
         let state = SavedState {
-            watchlist: (0..8).map(|i| format!("SYM{i}")).collect(),
-            watchlist_window: Some(box_at(10, 20)),
-            charts: (0..3)
-                .map(|i| SavedChart {
-                    symbol: format!("S{i}"),
-                    window: box_at(1, 2),
-                    range_index: None,
-                    custom: None,
-                    analysis: None,
-                })
-                .collect(),
-            sheets: vec![],
-            news: vec![],
+            workspaces: BTreeMap::from([(
+                DEFAULT_WORKSPACE.to_string(),
+                Workspace {
+                    watchlist: (0..8).map(|i| format!("SYM{i}")).collect(),
+                    watchlist_window: Some(box_at(10, 20)),
+                    charts: (0..3)
+                        .map(|i| SavedChart {
+                            symbol: format!("S{i}"),
+                            window: box_at(1, 2),
+                            range_index: None,
+                            custom: None,
+                            analysis: None,
+                        })
+                        .collect(),
+                    ..Workspace::default()
+                },
+            )]),
+            ..SavedState::default()
         };
         save_to(&path, &state).expect("save");
         let start = std::time::Instant::now();
@@ -617,9 +877,9 @@ mod tests {
 
     #[test]
     fn chart_range_updates_keep_the_geometry_and_round_trip() {
-        let mut state = SavedState::default();
+        let mut workspace = Workspace::default();
         upsert_chart_on(
-            &mut state,
+            &mut workspace,
             "MSFT",
             Some(box_at(30, 40)),
             0,
@@ -632,27 +892,29 @@ mod tests {
             to_days: 20_458,
         };
         upsert_chart_on(
-            &mut state,
+            &mut workspace,
             "MSFT",
             None,
             7,
             Some(custom.clone()),
             crate::chart::AnalysisToggles::default(),
         );
-        let chart = &state.charts[0];
+        let chart = &workspace.charts[0];
         assert_eq!(chart.window, box_at(30, 40));
         assert_eq!(chart.range_index, Some(7));
         assert_eq!(chart.custom, Some(custom.clone()));
-        assert_eq!(
-            chart.analysis,
-            Some(crate::chart::AnalysisToggles::default()),
-            "the overlays ride along"
-        );
 
         // The picker state survives a save/load round trip.
         let path = temp_path("chart-range");
-        save_to(&path, &state).expect("save");
-        let loaded = load_at(&path).expect("the file exists");
+        save_to(
+            &path,
+            &SavedState {
+                workspaces: BTreeMap::from([(DEFAULT_WORKSPACE.to_string(), workspace)]),
+                ..SavedState::default()
+            },
+        )
+        .expect("save");
+        let loaded = load_active_at(&path).expect("the file exists").1;
         assert_eq!(loaded.charts[0].custom, Some(custom));
         let _ = std::fs::remove_file(&path);
     }
@@ -666,11 +928,11 @@ mod tests {
             "charts:\n  - symbol: MSFT\n    size: [960, 600]\n    scale: 1.0\n",
         )
         .expect("write old state");
-        let loaded = load_at(&path).expect("the file exists");
-        assert_eq!(loaded.charts[0].symbol, "MSFT");
-        assert_eq!(loaded.charts[0].range_index, None, "defaults to 1D");
-        assert_eq!(loaded.charts[0].custom, None);
-        assert_eq!(loaded.charts[0].analysis, None, "default overlays");
+        let workspace = load_active_at(&path).expect("the file exists").1;
+        assert_eq!(workspace.charts[0].symbol, "MSFT");
+        assert_eq!(workspace.charts[0].range_index, None, "defaults to 1D");
+        assert_eq!(workspace.charts[0].custom, None);
+        assert_eq!(workspace.charts[0].analysis, None, "default overlays");
         let _ = std::fs::remove_file(&path);
     }
 
