@@ -1475,25 +1475,33 @@ pub fn chart_pane<S: 'static>(
         )
         .child(
             Button::new("News")
-                .on_press(|s: &mut ChartState| {
-                    crate::news::request_open(s.symbol.clone());
+                .on_press({
+                    let project = project.clone();
+                    move |hs: &mut S| crate::news::request_open(project(hs).symbol.clone())
                 })
                 .build(k),
         )
         .child(
             Button::new("Refresh")
-                .on_press(ChartState::refresh)
+                .on_press({
+                    let project = project.clone();
+                    move |hs: &mut S| project(hs).refresh()
+                })
                 .build(k),
         );
 
     let picker = SegmentedControl::new(&RANGE_LABELS, Some(s.range_index))
         .label("Range")
         .fit()
-        .on_pick(|s: &mut ChartState, index, _| {
-            if s.range_index != index {
-                s.range_index = index;
-                s.refresh();
-                save_view(s);
+        .on_pick({
+            let project = project.clone();
+            move |hs: &mut S, index, _| {
+                let c = project(hs);
+                if c.range_index != index {
+                    c.range_index = index;
+                    c.refresh();
+                    save_view(c);
+                }
             }
         })
         .build(k);
@@ -1526,7 +1534,7 @@ pub fn chart_pane<S: 'static>(
         })
         .child(header)
         .child(row().w_full().gap(8.0).child(picker).child(analysis_menu))
-        .child(chart_custom_row(s, k));
+        .child(chart_custom_row(s, k, project));
 
     let label_ink = k.c.text_muted;
     let hairline = Color {
@@ -1813,46 +1821,58 @@ pub fn chart_pane<S: 'static>(
             .grow(1.0)
             .min_h(0.0)
             .transition(Transition::draw())
-            .on_drag(|s: &mut ChartState, d: &mut Drag, tx: &mut Tx| {
-                if tx.button() != PointerButton::Primary {
-                    return;
-                }
-                match d.phase {
-                    Phase::Down => {
-                        let Some(anchor) = nearest_index(d.x, d.w, s.candles.len()) else {
-                            return;
-                        };
-                        s.drag = Some(DragSelect {
-                            anchor,
-                            current: anchor,
-                        });
-                        s.hover = Some(anchor);
+            .on_drag({
+                let project = project.clone();
+                move |hs: &mut S, d: &mut Drag, tx: &mut Tx| {
+                    let s = project(hs);
+                    if tx.button() != PointerButton::Primary {
+                        return;
                     }
-                    Phase::Move => {
-                        let Some(select) = &mut s.drag else { return };
-                        if let Some(current) = nearest_index(d.x, d.w, s.candles.len()) {
-                            select.current = current;
-                            s.hover = Some(current);
+                    match d.phase {
+                        Phase::Down => {
+                            let Some(anchor) = nearest_index(d.x, d.w, s.candles.len()) else {
+                                return;
+                            };
+                            s.drag = Some(DragSelect {
+                                anchor,
+                                current: anchor,
+                            });
+                            s.hover = Some(anchor);
                         }
-                    }
-                    Phase::Up => {
-                        // ESC, a focus loss or a pointer grab: cancel, apply otherwise.
-                        let cancelled = d.cancelled();
-                        if let Some(select) = s.drag.take() {
-                            s.hover = None;
-                            if !cancelled {
-                                apply_drag_selection(s, select.anchor, select.current);
+                        Phase::Move => {
+                            let Some(select) = &mut s.drag else { return };
+                            if let Some(current) = nearest_index(d.x, d.w, s.candles.len()) {
+                                select.current = current;
+                                s.hover = Some(current);
+                            }
+                        }
+                        Phase::Up => {
+                            // ESC, a focus loss or a pointer grab: cancel, apply otherwise.
+                            let cancelled = d.cancelled();
+                            if let Some(select) = s.drag.take() {
+                                s.hover = None;
+                                if !cancelled {
+                                    apply_drag_selection(s, select.anchor, select.current);
+                                }
                             }
                         }
                     }
                 }
             })
-            .on_pointer_move_local(|s: &mut ChartState, e, _| {
-                s.hover = nearest_index(e.x, e.w, s.candles.len());
+            .on_pointer_move_local({
+                let project = project.clone();
+                move |hs: &mut S, e, _| {
+                    let s = project(hs);
+                    s.hover = nearest_index(e.x, e.w, s.candles.len());
+                }
             })
-            .on_hover_change(|s: &mut ChartState, inside, _| {
-                if !inside {
-                    s.hover = None;
+            .on_hover_change({
+                let project = project.clone();
+                move |hs: &mut S, inside, _| {
+                    let s = project(hs);
+                    if !inside {
+                        s.hover = None;
+                    }
                 }
             })
         },
@@ -2082,7 +2102,7 @@ fn chart_status_text(s: &ChartState, k: &Kit) -> El {
 }
 
 /// The custom-period form, visible only when the *Custom* segment is selected.
-fn chart_custom_row(s: &ChartState, k: &Kit) -> El {
+fn chart_custom_row<S: 'static>(s: &ChartState, k: &Kit, project: &ChartProject<S>) -> El {
     if s.range_index != RANGE_LABELS.len() - 1 {
         return el();
     }
@@ -2096,7 +2116,10 @@ fn chart_custom_row(s: &ChartState, k: &Kit) -> El {
         .padding(8.0)
         .radius(k.radius.md)
         .fill(k.c.bg_base)
-        .on_edit(|s: &mut ChartState| &mut s.custom_from);
+        .on_edit({
+            let project = project.clone();
+            move |hs: &mut S| &mut project(hs).custom_from
+        });
     let to = text_input(&s.custom_to, k.ty.body)
         .key("custom-to")
         .label("To")
@@ -2107,9 +2130,15 @@ fn chart_custom_row(s: &ChartState, k: &Kit) -> El {
         .padding(8.0)
         .radius(k.radius.md)
         .fill(k.c.bg_base)
-        .on_edit(|s: &mut ChartState| &mut s.custom_to);
+        .on_edit({
+            let project = project.clone();
+            move |hs: &mut S| &mut project(hs).custom_to
+        });
     let apply = Button::new("Apply")
-        .on_press(ChartState::apply_custom_range)
+        .on_press({
+            let project = project.clone();
+            move |hs: &mut S| project(hs).apply_custom_range()
+        })
         .build(k);
     let error = s
         .custom_error
