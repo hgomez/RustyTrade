@@ -1502,14 +1502,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let body = if let Some((symbol, point)) = s.menu.as_ref() {
         let remove = symbol.clone();
-        let news_symbol = symbol.clone();
+        // News has its own row-leading glyph; the row menu only removes.
         context_menu("row-menu", body, Some(*point))
-            .item(MenuItem::new(format!("News for {news_symbol}")).on_select(
-                move |s: &mut State| {
-                    news::open_window(news_symbol.clone(), None);
-                    s.menu = None;
-                },
-            ))
             .item(
                 MenuItem::new(format!("Remove {remove}")).on_select(move |s: &mut State| {
                     remove_symbol(s, &remove);

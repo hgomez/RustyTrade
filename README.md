@@ -107,8 +107,8 @@ from [Yahoo Finance](https://finance.yahoo.com/).
 - **Persistent chart ranges**: each chart window remembers its selected range (and
   applied custom period) in the state file, so reopening the app restores the charts
   on the range they were last shown with.
-- **News windows with an in-app reader**: right-click a watchlist row and choose
-  *News for {symbol}*, or press the *News* button in a chart window — a dedicated
+- **News windows with an in-app reader**: press the newspaper glyph at the start of
+  a watchlist row, or the *News* button in a chart window — a dedicated
   window lists the symbol's recent Yahoo Finance stories (title, publisher, UTC
   date/time). Clicking a headline opens the article **in the window** (readable text
   extracted from the page, scrollable) with *← Headlines* to go back and a *Browser*
