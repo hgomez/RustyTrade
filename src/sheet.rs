@@ -6,8 +6,9 @@ use rune::{Align, Curve, Easing, El, Transition, icon, row};
 use rune_kit::{Cell, Kit, Table, TableColumn};
 
 use crate::chart;
+use crate::lists::{Row, RowCell};
 use crate::news;
-use crate::{Row, RowCell, State};
+use crate::watch::{State, open_chart, sort_active_rows};
 
 /// Builds the watchlist table for the current state.
 pub fn table(s: &State, k: &Kit) -> El {
@@ -77,7 +78,7 @@ pub fn table(s: &State, k: &Kit) -> El {
             let symbol = s.lists[s.active].rows[i].symbol.clone();
             let row_symbol = symbol.clone();
             actions_cell::<State>(&symbol, &cell_k, move |s: &mut State| {
-                crate::open_chart(s, row_symbol.clone())
+                open_chart(s, row_symbol.clone())
             })
         } else {
             cell(&s.lists[s.active].rows[i], col, &cell_k)
@@ -94,13 +95,13 @@ pub fn table(s: &State, k: &Kit) -> El {
                 Curve::tween(0.20, Easing::EASE_OUT),
                 Curve::tween(0.18, Easing::EASE_OUT),
             )
-            .on_press(move |s: &mut State| crate::open_chart(s, chart_symbol.clone()))
+            .on_press(move |s: &mut State| open_chart(s, chart_symbol.clone()))
             .on_secondary_press(move |s: &mut State, point, _| {
                 s.menu = Some((symbol.clone(), point));
             })
     })
-    .on_open(|s: &mut State, symbol, _| crate::open_chart(s, symbol.to_string()))
-    .on_sort(|s: &mut State, col, dir, _| crate::sort_active_rows(s, col, dir))
+    .on_open(|s: &mut State, symbol, _| open_chart(s, symbol.to_string()))
+    .on_sort(|s: &mut State, col, dir, _| sort_active_rows(s, col, dir))
     .zebra(true)
     .build(s, k)
     .grow(1.0)

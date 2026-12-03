@@ -127,6 +127,19 @@ pub struct SavedSheet {
     pub path: String,
 }
 
+/// One secondary Market Watch panel: its stable id, geometry and open lists (the
+/// primary panel is not persisted here: its watchlist and open lists are the
+/// workspace's own `watchlist` and `sheets` fields).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedQuote {
+    pub id: String,
+    #[serde(flatten)]
+    pub window: WindowBox,
+    /// The panel's open lists (descriptor paths, in tab order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<String>,
+}
+
 /// One workspace: the panels and context a named layout remembers. The fields are
 /// the old flat state-file shape (kept for migration, D-027/W2).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -146,6 +159,9 @@ pub struct Workspace {
     /// News windows that were open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub news: Vec<SavedNews>,
+    /// Secondary Market Watch panels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quotes: Vec<SavedQuote>,
 }
 
 /// The name of the workspace pre-existing state files migrate into.
@@ -192,6 +208,7 @@ impl Workspace {
             charts: Vec::new(),
             sheets: Vec::new(),
             news: Vec::new(),
+            quotes: Vec::new(),
         }
     }
 }
@@ -216,8 +233,6 @@ static SAVE_LOCK: Mutex<()> = Mutex::new(());
 /// Chart windows that closed on their own (user close, not app quit); the watchlist
 /// drains the queue to drop their stale `WindowHandle`s. Cross-app by design: the
 /// chart window's close hook cannot reach the watchlist's state directly.
-static CLOSED_CHARTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
 /// Reads a state file. `None` when it does not exist yet (first launch); a file that
 /// exists but cannot be read or parsed falls back to an empty state with the reason on
 /// stderr, so a corrupt file never blocks the app from starting. Pre-workspace files
@@ -450,6 +465,52 @@ fn set_open_lists_at(path: &Path, paths: &[String]) -> Result<(), String> {
     })
 }
 
+/// Inserts or updates one secondary Market Watch panel's entry (by panel id).
+pub fn upsert_quote_panel(id: &str, window: WindowBox, lists: Vec<String>) -> Result<(), String> {
+    modify_on(&path(), |workspace| {
+        match workspace.quotes.iter_mut().find(|panel| panel.id == id) {
+            Some(panel) => {
+                if !window.is_unset() {
+                    panel.window = window;
+                }
+                panel.lists = lists;
+            }
+            None => workspace.quotes.push(SavedQuote {
+                id: id.to_string(),
+                window,
+                lists,
+            }),
+        }
+    })
+}
+
+/// Replaces one secondary panel's open-list set (its geometry is untouched).
+pub fn set_quote_lists(id: &str, lists: Vec<String>) -> Result<(), String> {
+    modify_on(&path(), |workspace| {
+        if let Some(panel) = workspace.quotes.iter_mut().find(|panel| panel.id == id) {
+            panel.lists = lists;
+        }
+    })
+}
+
+/// Removes a secondary panel's entry (its window was closed).
+pub fn remove_quote_panel(id: &str) -> Result<(), String> {
+    modify_on(&path(), |workspace| {
+        workspace.quotes.retain(|panel| panel.id != id);
+    })
+}
+
+/// Reads one secondary panel's saved entry.
+pub fn quote_panel(id: &str) -> Option<SavedQuote> {
+    load_active().and_then(|(_, workspace)| {
+        workspace
+            .quotes
+            .iter()
+            .find(|panel| panel.id == id)
+            .cloned()
+    })
+}
+
 /// Inserts or updates a news window's entry.
 pub fn upsert_news(symbol: &str, window: WindowBox) -> Result<(), String> {
     modify_on(&path(), |state| {
@@ -482,19 +543,6 @@ pub fn news_window(symbol: &str) -> Option<WindowBox> {
             .find(|news| news.symbol == symbol)
             .map(|news| news.window)
     })
-}
-
-/// Records that a chart window closed on its own (not as part of an app quit).
-pub fn note_chart_closed(symbol: &str) {
-    let mut closed = CLOSED_CHARTS.lock().unwrap_or_else(|e| e.into_inner());
-    if !closed.iter().any(|s| s == symbol) {
-        closed.push(symbol.to_string());
-    }
-}
-
-/// Takes the symbols of chart windows closed since the last call.
-pub fn take_closed_charts() -> Vec<String> {
-    std::mem::take(&mut *CLOSED_CHARTS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[cfg(test)]
@@ -552,6 +600,11 @@ mod tests {
                         range_index: None,
                         custom: None,
                         analysis: None,
+                    }],
+                    quotes: vec![SavedQuote {
+                        id: "watch-2".into(),
+                        window: box_at(90, 100),
+                        lists: vec!["/tmp/extra.yaml".into()],
                     }],
                 },
             )]),
@@ -934,15 +987,5 @@ mod tests {
         assert_eq!(workspace.charts[0].custom, None);
         assert_eq!(workspace.charts[0].analysis, None, "default overlays");
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn closed_chart_notes_dedupe_and_drain() {
-        note_chart_closed("AAPL");
-        note_chart_closed("AAPL");
-        note_chart_closed("MSFT");
-        let drained = take_closed_charts();
-        assert_eq!(drained, vec!["AAPL".to_string(), "MSFT".to_string()]);
-        assert!(take_closed_charts().is_empty(), "drained once");
     }
 }

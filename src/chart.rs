@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 use rune::tok::type_;
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, Drag, El, Icon, Key, KeyEvent, LineCap, Path, Phase,
-    PointerButton, Shape, TextEdit, Transition, Tx, WindowGeometry, WindowPlacement, canvas, col,
-    el, memo, row, text, text_input,
+    PointerButton, Shape, TextEdit, Transition, Tx, WindowGeometry, WindowHandle, WindowPlacement,
+    canvas, col, el, memo, row, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, Kit, Menu, MenuItem, Placement, RollingText, SegmentedControl, root,
 };
+
+use std::collections::HashMap;
 
 use crate::analysis;
 use crate::config::{ChartLine, YAxisSide};
@@ -41,6 +43,82 @@ pub static CHART_ICON: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M3 3v16a2 2 0 0 0 2 2h16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="m7 13 3-3 4 4 5-6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// The open chart windows by symbol (their handles). Shared by every Market Watch
+/// panel, so a symbol has one chart window across the whole app: a repeated open
+/// brings it forward instead of duplicating it.
+static OPEN_CHARTS: std::sync::Mutex<Option<HashMap<String, WindowHandle>>> =
+    std::sync::Mutex::new(None);
+
+fn with_charts<R>(f: impl FnOnce(&mut HashMap<String, WindowHandle>) -> R) -> R {
+    let mut guard = OPEN_CHARTS.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(HashMap::new))
+}
+
+/// How many chart windows are open (workspace switches wait for them to close).
+pub fn open_count() -> usize {
+    with_charts(|charts| charts.len())
+}
+
+/// Closes every open chart window (a workspace switch); returns how many.
+pub fn close_all() -> usize {
+    let handles = with_charts(std::mem::take);
+    for handle in handles.values() {
+        handle.close();
+    }
+    handles.len()
+}
+
+/// Opens the chart window for a symbol, or brings the existing one forward. With
+/// `live` the window's geometry, range and overlays persist in the state file
+/// (headless runs and tests pass `false` so they never touch the user's state).
+pub fn open_window(
+    symbol: String,
+    live: bool,
+    placement: Option<persist::WindowBox>,
+    restored: Option<Restored>,
+) {
+    let key = format!("chart-{symbol}");
+    if with_charts(|charts| {
+        charts
+            .get(&key)
+            .map(|handle| {
+                handle.open();
+            })
+            .is_some()
+    }) {
+        return;
+    }
+    let mut spec = rune::WindowSpec::from_app(&key, app_for(&symbol, live, restored.clone()));
+    if let Some(window) = placement
+        && !window.is_unset()
+    {
+        if window.position.is_some() {
+            spec = spec.window_placement(window.as_placement());
+        } else {
+            // Wayland: no position is observable, but size and maximized still restore.
+            spec.options.physical_size = Some((window.size[0], window.size[1]));
+            if window.maximized {
+                spec = spec.maximized(true);
+            }
+        }
+    }
+    let handle = rune::open_window(spec);
+    with_charts(|charts| charts.insert(key, handle));
+    if live {
+        let record = placement.unwrap_or_default();
+        let restored = restored.unwrap_or_default();
+        if let Err(error) = persist::upsert_chart(
+            &symbol,
+            Some(record),
+            restored.range_index,
+            restored.custom,
+            restored.analysis.unwrap_or_default(),
+        ) {
+            eprintln!("rustytrade: {error}");
+        }
+    }
+}
 
 /// Which price-action analyses a chart overlays. Each one toggles
 /// independently; new analyses join as fields and gate their own UI, overlay
@@ -387,11 +465,11 @@ fn chart_poll(s: &mut ChartState, _clock: f64, tx: &mut Tx) -> bool {
 /// The window closed: drop its state-file entry, unless the whole app is quitting —
 /// then the chart should reopen on the next launch.
 fn chart_closed(s: &mut ChartState, _tx: &mut Tx) {
+    with_charts(|charts| charts.remove(&format!("chart-{}", s.symbol)));
     if s.quitting || rune::quitting() {
         return;
     }
     s.save_error = persist::remove_chart(&s.symbol).err();
-    persist::note_chart_closed(&s.symbol);
 }
 
 /// App-level shortcut: Ctrl+Q quits (Cmd+Q on macOS); ESC cancels a drag

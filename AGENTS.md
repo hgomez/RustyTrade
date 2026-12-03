@@ -58,8 +58,14 @@ cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree   # head
 
 ## Project layout
 
-- `src/main.rs` — app state (the quote lists behind the window's tabs), icon toolbar
-  and tab strip, view, scheduling, state tests.
+- `src/main.rs` — binary wiring: backend selection, theme init, and running the
+  primary Market Watch panel.
+- `src/watch.rs` — the Market Watch panel app: state (quote lists behind the
+  window's tabs), icon toolbar and tab strip, view, scheduling, panel registry
+  (`+` opens secondary panels) and tests.
+- `src/chart.rs` — the chart window app (`--chart SYMBOL` runs it standalone) with
+  the price-action overlays, and the shared open-chart registry (one chart window
+  per symbol across all panels).
 - `src/lists.rs` — the `List` model behind each tab (name, descriptor path, rows,
   per-list fetch state) with row sorting, descriptor save and unit tests.
 - `src/icons.rs` — house-style stroke glyphs for the toolbar (refresh, save, menu)
@@ -82,9 +88,10 @@ cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree   # head
   row-leading chart/news action glyphs.
 - `src/descriptor.rs` — YAML quote-list descriptor files (name + symbols); load/save
   with unit tests.
-- `src/persist.rs` — YAML state file (watchlist + the window's geometry + the open
-  lists as descriptor paths + open chart/news windows, with each chart's saved range
-  picker state); save/load with explicit-path internals covered by unit tests.
+- `src/persist.rs` — YAML state file: named workspaces (watchlist + the primary
+  panel's geometry and open lists + secondary panels + open chart/news windows,
+  with each chart's saved range/overlays); save/load with explicit-path internals
+  covered by unit tests.
 - `src/news.rs` — the shared `NEWS_ICON` newspaper glyph and per-symbol news windows
   with an in-app article reader.
 - `src/chart.rs` — the `CHART_ICON` line-chart glyph and the chart window app, one per

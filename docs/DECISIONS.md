@@ -858,3 +858,63 @@ fetch/add/save logic between two state types; the sheet-per-descriptor window
 geometry is gone (tabs share the one window's geometry); Rune's multi-window
 machinery remains only for charts and news. The descriptor YAML format and the
 state file's `watchlist`/`charts`/`news` sections are unchanged.
+
+## D-028 — Named workspaces (MT4/Ninja style)
+
+**Date:** 2026-06
+
+**Context.** After unifying the quote windows (D-027), the app still had a single
+implicit "session state". Trading platforms model a trading session as a
+**workspace**: panels + layout + context, saveable and switchable by name.
+
+**Decision.**
+
+- The state file becomes `{ active, workspaces: { name → Workspace } }`, where
+  `Workspace` is the former flat shape (watchlist, window geometry, open lists,
+  charts, news). Pre-workspace flat files migrate into a `Default` workspace on
+  load; a `Default` workspace always exists once the file is written.
+- Every incremental save (`modify_on`) edits the **active** workspace; workspace
+  management (upsert/set-active/delete) rewrites the whole file under the same
+  save lock. Explicit-path `*_at` variants keep the functions unit-testable.
+- Switching: snapshot the active workspace's panels in memory, close every
+  chart/news window (and secondary panel), and let `poll` finalize when all the
+  close hooks have drained — the closing windows' `remove_chart`/`remove_news`
+  only ever touch the old (still active) workspace, whose slot is then rewritten
+  from the snapshot — before the target workspace's panels reopen. This ordering
+  makes the close hooks harmless without a global "switching" flag.
+- Chart panels now save their `AnalysisToggles` with the range (immediately on
+  toggle), so a workspace restores symbols, timeframes **and** indicators.
+
+**Consequences.** Workspaces are cheap copies of panel sets; the app menu gains
+Open/Delete/Save-as. Multi-screen layouts are remembered wherever the platform
+reports placements (X11/macOS; Wayland still reports none).
+
+## D-029 — Multiple Market Watch panels; shared window registries
+
+**Date:** 2026-06
+
+**Context.** In the workspace model, quotes live in *Market Watch* panels. The
+toolbar's `+` (D-027's "new list") becomes "new panel", matching how traders run
+several quote grids across screens.
+
+**Decision.**
+
+- `src/watch.rs` owns the Market Watch app, instantiable as the **primary**
+  panel (the process's main window; hosts the workspace's watchlist and open
+  lists) or **secondary** panels (own window, own tabs, own geometry). The
+  primary drives restoration: its first polls open the workspace's charts, news
+  windows and secondary panels; it is not closable (closing it would orphan the
+  secondaries, whose apps Rune drives from the same event loop).
+- Secondary panels persist as `Workspace.quotes: [{ id, window, lists }]`,
+  writing by stable id (`watch-N`); closing one removes its entry (unless the
+  app is quitting or a workspace switch is in flight). Their list edits save the
+  entry's list set; the watchlist symbols stay written by the primary only.
+- Window registries move to the modules that own the windows: charts get a
+  global `HashMap<symbol, WindowHandle>` in `chart.rs` (so a symbol has exactly
+  one chart window across all panels; the `CLOSED_CHARTS` queue dies — close
+  hooks unregister directly), news keeps its registry and gains `close_all()`,
+  panels keep theirs in `watch.rs`.
+
+**Consequences.** One symbol = one chart window wherever the click came from;
+workspace switches tear down and rebuild the full panel set; the descriptor
+format and per-list behaviour are unchanged.

@@ -72,16 +72,27 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   too — type "microsoft" and pick `MSFT`). Each row starts with chart and newspaper
   glyphs that open the symbol's chart and news windows; right-click a row and choose
   *Remove*.
-- **One quote window with tabs** (D-027): every quote list is a tab of the same
-  window — the built-in watchlist first (permanent), plus any number of lists backed
-  by descriptor files or untitled session-only lists. A toolbar of icons replaces the
-  old menu bar: *New list* (`+`), *Open descriptor…* (folder), *New chart…* (line
-  chart), *Save list* (disk) and *Refresh now* (circular arrow), with a trailing *≡*
-  menu for *Refresh now*, *Save list*, *Save list as…*, *Close list* and *Quit*.
-  The add-symbol input targets the active tab; every list refreshes every 30 s; a
-  dirty list shows a `•` on its tab. `Ctrl+S` saves the active list's descriptor,
-  `Ctrl+Shift+S` saves it under a new name, `Ctrl+W` closes its tab (never the
-  watchlist), `Ctrl+R` refreshes, `Ctrl+Q` quits (`Cmd` on macOS).
+- **Workspace-based UI** (D-027/D-028/D-029, MT4/Ninja style): the app is a set of
+  panels over named **workspaces**.
+  - **Market Watch panels**: the primary panel hosts the built-in watchlist
+    (permanent first tab) plus any number of descriptor-backed or untitled lists as
+    tabs; the toolbar's `+` opens additional **Market Watch panels** — their own
+    windows with their own tabs, geometry and open lists, persisted in the
+    workspace. A shared registry keeps one chart window per symbol across panels.
+  - **Toolbar**: *New Market Watch panel* (`+`), *Open descriptor…* (folder),
+    *New chart…* (line chart), *Save list* (disk) and *Refresh now* (circular
+    arrow), with a trailing *≡* menu: *Refresh now*, *New list*, *New Market Watch
+    panel*, *Save list*, *Save list as…*, *Close list*, *Open/Delete workspace*,
+    *Save workspace as…* and *Quit*. The add-symbol input targets the active tab;
+    every list refreshes every 30 s; a dirty list shows a `•` on its tab.
+    `Ctrl+S` saves the active list's descriptor, `Ctrl+Shift+S` saves it under a
+    new name, `Ctrl+W` closes its tab (never the watchlist), `Ctrl+R` refreshes,
+    `Ctrl+Q` quits (`Cmd` on macOS).
+  - **Named workspaces**: the `≡` menu lists *Open workspace: {name}* and *Delete
+    workspace: {name}* items plus *Save workspace as…*. Switching snapshots the
+    current panels, closes every chart/news/panel window, then restores the target
+    workspace's panels — watchlist, open lists, panel windows, charts (with their
+    ranges **and analysis overlays**, D-028) and news.
 - **Descriptor-backed lists**: a descriptor is a named YAML file with a list of
   symbols (`name:`, `symbols:`). Open one with the toolbar's folder icon (XDG portal
   file chooser) or start an untitled list with the `+` icon and save it to a
@@ -100,12 +111,15 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   button when you want the original page. The list refreshes on open, on demand, and
   every five minutes. Open news windows are saved to the session state (with their
   position where the platform reports one) and reopen at launch.
-- **Persistent session state**: the watchlist, the watchlist window's position, the
-  open quote lists (as tabs) and the open chart windows (with their positions) are
-  saved automatically to a YAML state file and restored at launch. The file lives at
+- **Persistent session state (workspaces)**: the state file holds named workspaces,
+  each remembering the watchlist, the primary panel's geometry, its open lists, the
+  secondary Market Watch panels, the open chart windows (with position, range,
+  custom period and overlays) and the news windows. The active workspace and its
+  panels are restored at launch. The file lives at
   `$XDG_CONFIG_HOME/rustytrade/state.yaml` (or `$HOME/.config/rustytrade/state.yaml`,
-  overridable with `RUSTYTRADE_STATE`). On Wayland, compositors own window positions,
-  so which windows were open is restored but positions are not.
+  overridable with `RUSTYTRADE_STATE`); pre-workspace files migrate into a `Default`
+  workspace on first load. On Wayland, compositors own window positions, so which
+  windows were open is restored but positions are not.
 - **Clear error reporting**: network or parse failures are shown inline on the row,
   never silently swallowed.
 - Light and dark themes following the system preference (`Kit::neutral`), or a
