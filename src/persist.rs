@@ -112,6 +112,9 @@ pub struct SavedChart {
     /// The applied custom window (only set when the picker sits on *Custom*).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom: Option<crate::provider::Range>,
+    /// The price-action analyses the window showed (absent in older files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<crate::chart::AnalysisToggles>,
 }
 
 /// One open news window: its symbol and saved geometry (same shape as a chart entry).
@@ -226,17 +229,18 @@ pub fn set_watchlist_window(window: WindowBox) -> Result<(), String> {
     modify_on(&path(), |state| state.watchlist_window = Some(window))
 }
 
-/// Inserts or updates a chart window's entry.
 /// Inserts or updates a chart window's entry: `window` (`None` keeps the saved
-/// geometry, e.g. for a range-only change), the picker index and custom window.
+/// geometry, e.g. for a range-only change), the picker index, custom window and the
+/// overlaid analyses.
 pub fn upsert_chart(
     symbol: &str,
     window: Option<WindowBox>,
     range_index: usize,
     custom: Option<crate::provider::Range>,
+    analysis: crate::chart::AnalysisToggles,
 ) -> Result<(), String> {
     modify_on(&path(), |state| {
-        upsert_chart_on(state, symbol, window, range_index, custom);
+        upsert_chart_on(state, symbol, window, range_index, custom, analysis);
     })
 }
 
@@ -247,6 +251,7 @@ fn upsert_chart_on(
     window: Option<WindowBox>,
     range_index: usize,
     custom: Option<crate::provider::Range>,
+    analysis: crate::chart::AnalysisToggles,
 ) {
     match state.charts.iter_mut().find(|chart| chart.symbol == symbol) {
         Some(chart) => {
@@ -255,12 +260,14 @@ fn upsert_chart_on(
             }
             chart.range_index = Some(range_index);
             chart.custom = custom;
+            chart.analysis = Some(analysis);
         }
         None => state.charts.push(SavedChart {
             symbol: symbol.to_string(),
             window: window.unwrap_or_default(),
             range_index: Some(range_index),
             custom,
+            analysis: Some(analysis),
         }),
     }
 }
@@ -297,6 +304,7 @@ pub fn upsert_news(symbol: &str, window: WindowBox) -> Result<(), String> {
                 window,
                 range_index: None,
                 custom: None,
+                analysis: None,
             }),
         }
     })
@@ -372,6 +380,7 @@ mod tests {
                 window: box_at(30, 40),
                 range_index: Some(2),
                 custom: None,
+                analysis: None,
             }],
             sheets: vec![SavedSheet {
                 path: "/tmp/crypto.yaml".into(),
@@ -381,6 +390,7 @@ mod tests {
                 window: box_at(70, 80),
                 range_index: None,
                 custom: None,
+                analysis: None,
             }],
         };
         save_to(&path, &state).expect("save");
@@ -415,6 +425,7 @@ mod tests {
                 window: box_at(1, 2),
                 range_index: None,
                 custom: None,
+                analysis: None,
             })
         })
         .expect("insert");
@@ -424,6 +435,7 @@ mod tests {
                 window: box_at(3, 4),
                 range_index: None,
                 custom: None,
+                analysis: None,
             })
         })
         .expect("insert");
@@ -589,6 +601,7 @@ mod tests {
                     window: box_at(1, 2),
                     range_index: None,
                     custom: None,
+                    analysis: None,
                 })
                 .collect(),
             sheets: vec![],
@@ -605,17 +618,36 @@ mod tests {
     #[test]
     fn chart_range_updates_keep_the_geometry_and_round_trip() {
         let mut state = SavedState::default();
-        upsert_chart_on(&mut state, "MSFT", Some(box_at(30, 40)), 0, None);
+        upsert_chart_on(
+            &mut state,
+            "MSFT",
+            Some(box_at(30, 40)),
+            0,
+            None,
+            crate::chart::AnalysisToggles::default(),
+        );
         // A range-only change (window `None`) keeps the saved geometry.
         let custom = crate::provider::Range::Custom {
             from_days: 20_454,
             to_days: 20_458,
         };
-        upsert_chart_on(&mut state, "MSFT", None, 7, Some(custom.clone()));
+        upsert_chart_on(
+            &mut state,
+            "MSFT",
+            None,
+            7,
+            Some(custom.clone()),
+            crate::chart::AnalysisToggles::default(),
+        );
         let chart = &state.charts[0];
         assert_eq!(chart.window, box_at(30, 40));
         assert_eq!(chart.range_index, Some(7));
         assert_eq!(chart.custom, Some(custom.clone()));
+        assert_eq!(
+            chart.analysis,
+            Some(crate::chart::AnalysisToggles::default()),
+            "the overlays ride along"
+        );
 
         // The picker state survives a save/load round trip.
         let path = temp_path("chart-range");
@@ -638,6 +670,7 @@ mod tests {
         assert_eq!(loaded.charts[0].symbol, "MSFT");
         assert_eq!(loaded.charts[0].range_index, None, "defaults to 1D");
         assert_eq!(loaded.charts[0].custom, None);
+        assert_eq!(loaded.charts[0].analysis, None, "default overlays");
         let _ = std::fs::remove_file(&path);
     }
 

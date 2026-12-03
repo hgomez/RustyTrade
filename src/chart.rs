@@ -45,7 +45,9 @@ pub static CHART_ICON: Icon = Icon {
 /// Which price-action analyses a chart overlays. Each one toggles
 /// independently; new analyses join as fields and gate their own UI, overlay
 /// data and scale widening.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub struct AnalysisToggles {
     /// Horizontal support/resistance levels (clustered swing pivots).
     pub levels: bool,
@@ -279,27 +281,45 @@ impl ChartState {
     }
 }
 
-/// Persists the picker state after a range change (chart windows save their own
-/// view; the geometry stays untouched). Headless and `--chart` runs never write.
+/// Persists the picker and analysis state after a range change or overlay toggle
+/// (chart windows save their own view; the geometry stays untouched). Headless and
+/// `--chart` runs never write.
 fn save_view(s: &mut ChartState) {
     if !s.persist_state {
         return;
     }
-    s.save_error = persist::upsert_chart(&s.symbol, None, s.range_index, s.custom.clone()).err();
+    s.save_error =
+        persist::upsert_chart(&s.symbol, None, s.range_index, s.custom.clone(), s.analysis).err();
+}
+
+/// Picker and analysis state restored from the state file (a fresh window opens on
+/// 1D with the default overlays).
+#[derive(Debug, Clone, Default)]
+pub struct Restored {
+    pub range_index: usize,
+    pub custom: Option<Range>,
+    pub analysis: Option<AnalysisToggles>,
 }
 
 /// Applies a picker state restored from the state file to a fresh chart state:
-/// the picker index, the applied custom window and its date fields.
-fn restore_view(s: &mut ChartState, restored: Option<(usize, Option<Range>)>) {
-    let Some((index, custom)) = restored else {
+/// the picker index, the applied custom window and its date fields, and the
+/// overlaid analyses (absent in older files: the defaults).
+fn restore_view(s: &mut ChartState, restored: Option<Restored>) {
+    let Some(restored) = restored else {
         return;
     };
+    let Restored {
+        range_index: index,
+        custom,
+        analysis,
+    } = restored;
     s.range_index = index;
     if let Some(Range::Custom { from_days, to_days }) = &custom {
         s.custom_from = TextEdit::new(time::format_date(*from_days));
         s.custom_to = TextEdit::new(time::format_date(*to_days));
     }
     s.custom = custom;
+    s.analysis = analysis.unwrap_or_default();
 }
 
 /// Saves this window's placement to the state file, debounced through `poll`.
@@ -352,8 +372,14 @@ fn chart_poll(s: &mut ChartState, _clock: f64, tx: &mut Tx) -> bool {
     }
     s.window_at = None;
     if let Some(window) = s.window {
-        s.save_error =
-            persist::upsert_chart(&s.symbol, Some(window), s.range_index, s.custom.clone()).err();
+        s.save_error = persist::upsert_chart(
+            &s.symbol,
+            Some(window),
+            s.range_index,
+            s.custom.clone(),
+            s.analysis,
+        )
+        .err();
     }
     true
 }
@@ -444,12 +470,8 @@ fn restore_saved_view(s: &mut ChartState) -> bool {
 /// the window's placement and picker state are saved to and restored from the state
 /// file; the standalone `--chart` debug run passes `false` so it never touches the
 /// user's state. `restored` re-applies the picker state saved with the previous
-/// session (range index and applied custom window).
-pub fn app_for(
-    symbol: &str,
-    persist_state: bool,
-    restored: Option<(usize, Option<Range>)>,
-) -> App<ChartState> {
+/// session (range, custom window and overlaid analyses).
+pub fn app_for(symbol: &str, persist_state: bool, restored: Option<Restored>) -> App<ChartState> {
     // AppSpec::new takes a `&'static str`: one small leak per chart window (bounded by
     // the number of symbols a user plots in a session).
     let title: &'static str = Box::leak(format!("RustyTrade — {symbol}").into_boxed_str());
@@ -1904,6 +1926,7 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
 /// The analysis pull-down menu: one checkbox item per overlay, toggling it
 /// without closing the menu (checkbox items stay open, per the kit's menu
 /// pattern). New analyses join as one more item.
+/// The toggle closures call `save_view` so a change is persisted immediately.
 fn analysis_menu(s: &ChartState, k: &Kit, layer: &mut Vec<El>) -> El {
     let open = s.analysis_menu_open;
     let trigger = Button::new("Analysis")
@@ -1914,7 +1937,10 @@ fn analysis_menu(s: &ChartState, k: &Kit, layer: &mut Vec<El>) -> El {
     let check = |label: &str, on: bool, toggle: fn(&mut AnalysisToggles)| {
         MenuItem::new(label)
             .checked(on)
-            .on_select(move |s: &mut ChartState| toggle(&mut s.analysis))
+            .on_select(move |s: &mut ChartState| {
+                toggle(&mut s.analysis);
+                save_view(s);
+            })
     };
     Menu::new("chart-analysis")
         .trigger(trigger)
@@ -2812,20 +2838,28 @@ mod tests {
         restore_view(&mut state, None);
         assert_eq!(state.range_index, 0, "no saved state: default 1D");
 
-        restore_view(&mut state, Some((4, None)));
+        restore_view(
+            &mut state,
+            Some(Restored {
+                range_index: 4,
+                custom: None,
+                analysis: None,
+            }),
+        );
         assert_eq!(state.range_index, 4, "preset index restored");
 
         let from = time::days_from_civil(2026, 1, 5);
         let to = time::days_from_civil(2026, 1, 9);
         restore_view(
             &mut state,
-            Some((
-                7,
-                Some(Range::Custom {
+            Some(Restored {
+                range_index: 7,
+                custom: Some(Range::Custom {
                     from_days: from,
                     to_days: to,
                 }),
-            )),
+                analysis: None,
+            }),
         );
         assert_eq!(state.range_index, 7);
         assert_eq!(
@@ -2837,6 +2871,30 @@ mod tests {
         );
         assert_eq!(state.custom_from.text, "2026-01-05", "date field restored");
         assert_eq!(state.custom_to.text, "2026-01-09");
+        assert_eq!(
+            state.analysis,
+            AnalysisToggles::default(),
+            "no saved overlays: the defaults"
+        );
+    }
+
+    #[test]
+    fn restore_view_applies_the_saved_overlays() {
+        let mut state = ChartState::new(None);
+        let analysis = AnalysisToggles {
+            levels: true,
+            volumes: true,
+            ..AnalysisToggles::default()
+        };
+        restore_view(
+            &mut state,
+            Some(Restored {
+                range_index: 0,
+                custom: None,
+                analysis: Some(analysis),
+            }),
+        );
+        assert_eq!(state.analysis, analysis, "the saved overlays come back");
     }
 
     #[test]

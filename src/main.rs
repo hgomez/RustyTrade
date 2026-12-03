@@ -220,12 +220,12 @@ pub fn open_chart(s: &mut State, symbol: String) {
 /// `placement`: geometry restored from the state file (`None`: record a fresh entry so
 /// the window is saved even before its placement arrives — Wayland never reports one).
 /// `restored`: the picker state saved with the previous session (`None`: a fresh
-/// window starts on 1D and resets any saved range).
+/// window starts on 1D and resets any saved range and overlays).
 fn open_chart_with(
     s: &mut State,
     symbol: String,
     placement: Option<persist::WindowBox>,
-    restored: Option<(usize, Option<provider::Range>)>,
+    restored: Option<chart::Restored>,
 ) {
     s.last_opened = Some(symbol.clone());
     let key = format!("chart-{symbol}");
@@ -254,8 +254,15 @@ fn open_chart_with(
     s.charts.insert(key, handle);
     if s.handle.is_some() {
         let record = placement.unwrap_or_default();
-        let (index, custom) = restored.unwrap_or((0, None));
-        s.save_error = persist::upsert_chart(&symbol, Some(record), index, custom).err();
+        let restored = restored.unwrap_or_default();
+        s.save_error = persist::upsert_chart(
+            &symbol,
+            Some(record),
+            restored.range_index,
+            restored.custom,
+            restored.analysis.unwrap_or_default(),
+        )
+        .err();
     }
 }
 
@@ -603,7 +610,11 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
                 s,
                 chart.symbol,
                 Some(chart.window),
-                Some((chart.range_index.unwrap_or(0), chart.custom)),
+                Some(chart::Restored {
+                    range_index: chart.range_index.unwrap_or(0),
+                    custom: chart.custom,
+                    analysis: chart.analysis,
+                }),
             );
         }
         changed = true;
@@ -1506,12 +1517,14 @@ mod tests {
                     },
                     range_index: Some(2),
                     custom: None,
+                    analysis: None,
                 },
                 persist::SavedChart {
                     symbol: "NVDA".into(),
                     window: persist::WindowBox::default(),
                     range_index: None,
                     custom: None,
+                    analysis: None,
                 },
             ],
             sheets: vec![persist::SavedSheet {
