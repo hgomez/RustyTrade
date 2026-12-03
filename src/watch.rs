@@ -23,12 +23,12 @@ use std::time::{Duration, Instant};
 
 use rune::tok::type_;
 use rune::{
-    App, AppHandle, AppSpec, Cx, El, FileDialogOptions, KeyEvent, PointerPress, TextEdit, Tx,
+    App, AppHandle, AppSpec, Cx, El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx,
     WindowGeometry, WindowHandle, WindowPlacement, col, row, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement,
-    SortDir, TableState, Toolbar, context_menu, glyphs, root,
+    SortDir, TableState, Toolbar, glyphs, root,
     shell::{TabItem, TabOrientation, TabStrip},
 };
 
@@ -129,8 +129,8 @@ pub struct State {
     last_update_text: Option<String>,
     /// Set by the Add button, the refresh icon or Ctrl+R; `poll` picks it up.
     refresh_due: bool,
-    /// Right-clicked row: `(symbol, pointer)` while the context menu is open.
-    pub(crate) menu: Option<(String, PointerPress)>,
+    /// Symbols awaiting removal confirmation (Delete on selected/cursored rows).
+    pending_removal: Option<Vec<String>>,
     /// Whether the app menu (the toolbar's trailing pull-down) is open.
     open_menu: bool,
     /// A tab rename in progress: `(list key, editor)`; committed on Enter.
@@ -203,7 +203,7 @@ impl State {
             last_refresh: None,
             last_update_text: None,
             refresh_due: true, // the first poll starts the initial fetch
-            menu: None,
+            pending_removal: None,
             open_menu: false,
             renaming: None,
             panel: Panel::Primary,
@@ -695,7 +695,7 @@ fn begin_workspace_switch(
     s.input = TextEdit::new("");
     s.verifying.clear();
     s.suggestions = None;
-    s.menu = None;
+    s.pending_removal = None;
     s.refresh_due = true;
 }
 
@@ -1335,7 +1335,50 @@ fn app_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         close_list(s, &key);
         return true;
     }
+    if event.key == Key::Delete {
+        request_removal(s);
+        return true;
+    }
     false
+}
+
+/// Delete on the table: asks to remove the selected rows (or the keyboard
+/// cursor's row when nothing is selected) from the active list, after a
+/// confirmation. No-op while a dialog or the tab rename editor holds the focus.
+fn request_removal(s: &mut State) {
+    if s.pending_removal.is_some()
+        || s.new_chart_open
+        || s.workspace_save_open
+        || s.renaming.is_some()
+    {
+        return;
+    }
+    let list = s.active();
+    let mut symbols: Vec<String> = s.active().table.selected().map(str::to_string).collect();
+    if symbols.is_empty() {
+        symbols = list
+            .table
+            .cursor()
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+    }
+    // Keep the ones actually in the list, in row order.
+    symbols.retain(|symbol| list.contains(symbol));
+    if symbols.is_empty() {
+        return;
+    }
+    s.pending_removal = Some(symbols);
+}
+
+/// The confirmation dialog's action: removes the pending symbols.
+fn confirm_removal(s: &mut State) {
+    let Some(symbols) = s.pending_removal.take() else {
+        return;
+    };
+    for symbol in &symbols {
+        remove_symbol(s, symbol);
+    }
 }
 
 /// Wall-clock `HH:MM` for the status line (UTC, no date crate).
@@ -1500,21 +1543,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let body = padded(body);
 
-    let body = if let Some((symbol, point)) = s.menu.as_ref() {
-        let remove = symbol.clone();
-        // News has its own row-leading glyph; the row menu only removes.
-        context_menu("row-menu", body, Some(*point))
-            .item(
-                MenuItem::new(format!("Remove {remove}")).on_select(move |s: &mut State| {
-                    remove_symbol(s, &remove);
-                    s.menu = None;
-                }),
-            )
-            .on_close(|s: &mut State| s.menu = None)
-            .build(&k, &mut layer)
-    } else {
-        body
-    };
+    if let Some(symbols) = &s.pending_removal {
+        let list_name = s.active().name.clone();
+        let what = match symbols.len() {
+            1 => symbols[0].clone(),
+            n => format!("{n} symbols"),
+        };
+        let confirm = Button::new(format!("Remove {what}"))
+            .variant(ButtonVariant::Danger)
+            .on_press(confirm_removal)
+            .build(&k)
+            .key("remove-confirm-remove");
+        Dialog::new("remove-confirm", format!("Remove from {}?", list_name))
+            .description(format!(
+                "{} will be removed from {}. This cannot be undone.",
+                what, list_name
+            ))
+            .fit()
+            .open(true)
+            .on_close(|s: &mut State| s.pending_removal = None)
+            .child(confirm.padding(16.0))
+            .build(&k, &mut layer);
+    }
 
     if s.new_chart_open {
         let field = text_input(&s.new_chart_input, k.ty.body)
@@ -2290,67 +2340,6 @@ mod tests {
             "the quote window stays on screen"
         );
     }
-
-    #[test]
-    fn a_secondary_press_opens_the_remove_menu_and_its_item_removes_the_row() {
-        use rune::el;
-
-        fn menu_view(s: &State, cx: &mut Cx<State>) -> El {
-            let k = Kit::neutral(cx.system_dark());
-            let mut layer = Vec::new();
-            let trigger = el()
-                .size(400.0, 200.0)
-                .on_secondary_press(|s: &mut State, point, _| {
-                    s.menu = Some((s.lists[0].rows[0].symbol.clone(), point));
-                });
-            let body = context_menu("row-menu", trigger, s.menu.as_ref().map(|(_, p)| *p))
-                .item(MenuItem::new("Remove").on_select(|s: &mut State| {
-                    let symbol = s
-                        .menu
-                        .as_ref()
-                        .map(|(sym, _)| sym.clone())
-                        .unwrap_or_default();
-                    remove_symbol(s, &symbol);
-                    s.menu = None;
-                }))
-                .on_close(|s: &mut State| s.menu = None)
-                .build(&k, &mut layer);
-            root(body, layer)
-        }
-
-        let mut rt = Runtime::new(
-            State::new(None),
-            menu_view,
-            (400.0, 200.0),
-            Env::new(true, 1.0),
-        );
-        rt.frame(0.0);
-        rt.secondary_down(200.0, 100.0);
-        rt.secondary_up(200.0, 100.0);
-        rt.frame(0.0);
-        for _ in 0..60 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(rt.state.menu.is_some(), "the menu state is set");
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("row-menu-menu")),
-            "the menu is mounted"
-        );
-
-        let before = rt.state.lists[0].rows.len();
-        let (x, y) = rt.find("row-menu-item0").expect("menu item");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_eq!(
-            rt.state.lists[0].rows.len(),
-            before - 1,
-            "the row was removed"
-        );
-        assert!(rt.state.menu.is_none(), "the menu closed");
-    }
 }
 
 #[cfg(test)]
@@ -2654,5 +2643,122 @@ mod rename_tests {
             "the active list's rename started"
         );
         assert!(!rt.state.open_menu, "the menu closed");
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+    use rune::{Env, Key, Mods, Runtime};
+
+    #[test]
+    fn delete_requests_removal_of_selected_rows_then_the_cursor_row() {
+        let mut state = State::new(None);
+        // The selection wins.
+        state.lists[0].table.select("AAPL");
+        request_removal(&mut state);
+        assert_eq!(
+            state.pending_removal,
+            Some(vec!["AAPL".to_string()]),
+            "the selected row is requested"
+        );
+
+        // `select` also puts the cursor on the row, so a cursor-only request is
+        // covered by clearing the selection first.
+        let mut state = State::new(None);
+        state.lists[0].table.select("TSLA");
+        state.lists[0].table.clear_selection();
+        assert_eq!(state.lists[0].table.cursor(), Some("TSLA"));
+        request_removal(&mut state);
+        assert_eq!(
+            state.pending_removal,
+            Some(vec!["TSLA".to_string()]),
+            "no selection: the cursor's row is requested"
+        );
+
+        // Symbols not in the list are dropped; nothing in the table: no dialog.
+        let mut state = State::new(None);
+        state.lists[0].table.select("MISSING");
+        request_removal(&mut state);
+        assert_eq!(state.pending_removal, None, "nothing to remove");
+    }
+
+    #[test]
+    fn delete_while_a_dialog_or_rename_is_open_does_nothing() {
+        let mut state = State::new(None);
+        state.lists[0].table.select("AAPL");
+        state.pending_removal = Some(vec!["AAPL".into()]);
+        request_removal(&mut state);
+        assert_eq!(
+            state.pending_removal.as_ref().map(|v| v.len()),
+            Some(1),
+            "the pending confirmation is kept"
+        );
+
+        let mut state = State::new(None);
+        state.lists[0].table.select("AAPL");
+        state.renaming = Some((WATCHLIST_KEY.to_string(), TextEdit::new("x")));
+        request_removal(&mut state);
+        assert_eq!(
+            state.pending_removal, None,
+            "the rename editor owns the key"
+        );
+    }
+
+    #[test]
+    fn confirm_removal_removes_every_pending_symbol_and_schedules_a_refresh() {
+        let mut state = State::new(None);
+        state.refresh_due = false;
+        state.lists_dirty = false;
+        state.pending_removal = Some(vec!["AAPL".into(), "TSLA".into()]);
+
+        confirm_removal(&mut state);
+        assert!(!state.lists[0].contains("AAPL"));
+        assert!(!state.lists[0].contains("TSLA"));
+        assert_eq!(state.lists[0].rows.len(), DEFAULT_WATCHLIST.len() - 2);
+        assert!(state.refresh_due, "the removals are fetched");
+        assert!(state.lists_dirty, "the change is saved");
+        assert_eq!(state.pending_removal, None, "the dialog closed");
+    }
+
+    #[test]
+    fn delete_opens_the_confirmation_and_its_button_removes_the_row() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.on_key = Some(app_key);
+        rt.frame(0.0);
+        // Select the row (the table's selection; a click both selects and opens a
+        // chart, the selection side is the table's own concern).
+        rt.update(|s, _| s.lists[0].table.select("AAPL"));
+        rt.frame(0.0);
+
+        rt.key(KeyEvent {
+            key: Key::Delete,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.pending_removal,
+            Some(vec!["AAPL".to_string()]),
+            "Delete asks for confirmation"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("remove-confirm-remove")),
+            "the confirmation dialog is mounted"
+        );
+
+        // Confirming removes the row and closes the dialog.
+        let (x, y) = rt.find("remove-confirm-remove").expect("the Remove button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.lists[0].contains("AAPL"), "the row was removed");
+        assert_eq!(rt.state.pending_removal, None, "the dialog closed");
     }
 }

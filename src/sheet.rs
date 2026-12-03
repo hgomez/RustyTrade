@@ -85,20 +85,16 @@ pub fn table(s: &State, k: &Kit) -> El {
         }
     })
     .row(|s: &State, i, el| {
-        // Secondary press on a row opens its context menu; a click opens the chart.
-        // Rows are keyed by symbol inside the table; the opacity transition gives
-        // them a soft entrance/exit when symbols are added or removed.
-        let symbol = s.lists[s.active].rows[i].symbol.clone();
-        let chart_symbol = symbol.clone();
+        // A click opens the chart; removal is Delete + confirmation. Rows are keyed
+        // by symbol inside the table; the opacity transition gives them a soft
+        // entrance/exit when symbols are added or removed.
+        let chart_symbol = s.lists[s.active].rows[i].symbol.clone();
         el.transition(Transition::opacity())
             .transition_motion(
                 Curve::tween(0.20, Easing::EASE_OUT),
                 Curve::tween(0.18, Easing::EASE_OUT),
             )
             .on_press(move |s: &mut State| open_chart(s, chart_symbol.clone()))
-            .on_secondary_press(move |s: &mut State, point, _| {
-                s.menu = Some((symbol.clone(), point));
-            })
     })
     .on_open(|s: &mut State, symbol, _| open_chart(s, symbol.to_string()))
     .on_sort(|s: &mut State, col, dir, _| sort_active_rows(s, col, dir))

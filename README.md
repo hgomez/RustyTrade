@@ -70,8 +70,9 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   *Add* or Enter — the symbol is checked against Yahoo first, so a bogus code (e.g.
   `SGO`) is never added: you get a "did you mean" list instead (search by label works
   too — type "microsoft" and pick `MSFT`). Each row starts with chart and newspaper
-  glyphs that open the symbol's chart and news windows; right-click a row and choose
-  *Remove*.
+  glyphs that open the symbol's chart and news windows. To remove symbols, select
+  them in the table (or arrow onto one) and press `Delete` — a confirmation dialog
+  asks before removing.
 - **Workspace-based UI** (D-027/D-028/D-029, MT4/Ninja style): the app is a set of
   panels over named **workspaces**.
   - **Market Watch panels**: the primary panel hosts the built-in watchlist
