@@ -939,3 +939,40 @@ name cancels.
 **Consequences.** Renames are crash-safe for descriptors and the watchlist; the
 tab title, the panel's title row and the table's accessible name all derive
 from `List.name`.
+
+## D-031 — Charts and news as panes inside the workspace window
+
+**Date:** 2026-06
+
+**Context.** Charts and news opened one OS window per symbol (D-027 kept them
+windowed); the user asked for them inside the workspace window, in a tiling or
+tabbed layout, configurable per window.
+
+**Decision.** Three-phase migration to embedded panes, one Rune window holding
+everything (a Rune app has one state per window, so the host panel owns the
+panes' sub-states):
+
+1. **News as panes** (this entry's step 1): `news.rs` becomes a pane model +
+   routed view — `NewsState` drops its window app (handle, placement hooks,
+   poll), background fetches land through a `NewsHost` seam implemented by the
+   host window, and the view routes its actions through `NewsRoutes<S>`
+   closures, keeping the module decoupled from the host's state type. The
+   panel's body splits (`SplitPane`, draggable divider, ratio in memory until
+   the layout step) between the quote list and a pane area: a `TabStrip` of
+   panes over the shown one, one pane per symbol (a repeated open activates).
+   The primary panel persists its pane set in `Workspace.news` (symbols only);
+   secondary panels' panes are session-only until the layout step. Chart
+   windows' *News* button queues `news::request_open`, drained by the primary's
+   poll.
+2. **Charts as panes** (next): the same treatment for `chart.rs` (candle
+   fetch/poll moves to the host; the overlay menu, drag-select and picker
+   re-route through per-pane actions).
+3. **Layout modes per window**: `tabs` (A), `tiled` (B, a `SplitPane` tree),
+   `split` (C, columns of tab strips) — a per-panel setting persisted in the
+   workspace, defaults from the config file; switching mode re-arranges the
+   open panes without closing them.
+
+**Consequences.** One window per workspace again; the close-and-wait machinery
+of workspace switches shrinks to charts-while-they-are-windows and secondary
+panels; window geometry for charts/news is replaced by pane layout (ratios,
+tab order) once the layout step lands; `--chart SYMBOL` stays for debugging.
