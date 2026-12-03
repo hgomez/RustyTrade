@@ -550,17 +550,6 @@ pub fn remove_news(symbol: &str) -> Result<(), String> {
     })
 }
 
-/// The saved geometry of one news window, if it has one.
-pub fn news_window(symbol: &str) -> Option<WindowBox> {
-    load_active().and_then(|(_, workspace)| {
-        workspace
-            .news
-            .iter()
-            .find(|news| news.symbol == symbol)
-            .map(|news| news.window)
-    })
-}
-
 #[cfg(test)]
 #[cfg(test)]
 mod tests {

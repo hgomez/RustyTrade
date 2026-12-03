@@ -8,7 +8,7 @@ use rune_kit::{Cell, Kit, Table, TableColumn};
 use crate::chart;
 use crate::lists::{Row, RowCell};
 use crate::news;
-use crate::watch::{State, open_chart, sort_active_rows};
+use crate::watch::{State, open_chart, open_news_pane, sort_active_rows};
 
 /// Builds the watchlist table for the current state.
 pub fn table(s: &State, k: &Kit) -> El {
@@ -77,9 +77,15 @@ pub fn table(s: &State, k: &Kit) -> El {
         if col == "actions" {
             let symbol = s.lists[s.active].rows[i].symbol.clone();
             let row_symbol = symbol.clone();
-            actions_cell::<State>(&symbol, &cell_k, move |s: &mut State| {
-                open_chart(s, row_symbol.clone())
-            })
+            actions_cell::<State>(
+                &symbol,
+                &cell_k,
+                move |s: &mut State| open_chart(s, row_symbol.clone()),
+                {
+                    let news_symbol = symbol.clone();
+                    move |s: &mut State| open_news_pane(s, news_symbol.clone())
+                },
+            )
         } else {
             cell(&s.lists[s.active].rows[i], col, &cell_k)
         }
@@ -128,16 +134,14 @@ pub(crate) fn cell(row: &Row, col: &str, k: &Kit) -> Cell {
 }
 
 /// The row-leading action glyphs: chart, then news. Pressing either opens the
-/// symbol's window; the rest of the row keeps its own click behaviour. Shared by the
-/// watchlist and quote-sheet tables; `S` is the window's state type and `open_chart`
-/// the window's own chart opener (the watchlist tracks its chart windows, the quote
-/// sheet opens them standalone).
+/// symbol's chart or news pane; the rest of the row keeps its own behaviour.
+/// `S` is the window's state type; the openers route into it.
 pub(crate) fn actions_cell<S: 'static>(
     symbol: &str,
     k: &Kit,
     open_chart: impl Fn(&mut S) + Clone + 'static,
+    open_news: impl Fn(&mut S) + Clone + 'static,
 ) -> Cell {
-    let news_symbol = symbol.to_string();
     Cell::el(
         row()
             .gap(8.0)
@@ -152,7 +156,7 @@ pub(crate) fn actions_cell<S: 'static>(
                 icon(&news::NEWS_ICON, 16.0)
                     .key(format!("news-{symbol}"))
                     .color(k.c.icon_muted)
-                    .on_press(move |_: &mut S| news::open_window(news_symbol.clone(), None, true)),
+                    .on_press(open_news),
             ),
     )
 }

@@ -1,71 +1,62 @@
-//! The news window: recent Yahoo Finance stories about one symbol, read in-app.
+//! The news pane: recent Yahoo Finance stories about one symbol, read in-app.
 //!
-//! One independent Rune window per symbol (`news::open_window`), like the charts.
-//! Clicking a headline opens the article in the window: the page's readable paragraphs
-//! are fetched (`provider::fetch_article`) and shown in a scrollable reading view, with
+//! News lives inside the Market Watch window as a pane of its tabbed pane area
+//! (D-031); it is no longer a window of its own. One pane per symbol; opening a
+//! symbol that already has a pane activates it. Clicking a headline opens the
+//! article in the pane: the page's readable paragraphs are fetched
+//! (`provider::fetch_article`) and shown in a scrollable reading view, with
 //! *← Headlines* to go back and *Browser* for the original page. The list refreshes
-//! on open, on demand, and every five minutes. The window's placement and open-ness are
-//! saved to the state file (debounced, like the charts), so open news windows reopen at
-//! launch. A process-global registry of open symbols keeps repeated opens from
-//! clobbering the saved geometry with a default entry.
+//! on open, on demand, and every five minutes (driven by the host window's poll).
+//!
+//! Windows outside the Market Watch panel (charts) ask for a pane through the
+//! request queue ([`request_open`]), which the panel's poll drains. Fetch results
+//! land through the [`NewsHost`] seam so this module stays decoupled from the
+//! host's state type.
 
-use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rune::tok::type_;
-use rune::{
-    App, AppHandle, AppSpec, Cx, El, Icon, Tx, WindowGeometry, WindowHandle, WindowPlacement, col,
-    row, text,
-};
+use rune::{El, Icon, Tx, col, row, text};
 use rune_kit::{Button, Kit};
 
-use crate::persist;
 use crate::provider::{self, NewsItem};
-use crate::theme;
 use crate::time;
 
 /// How often the headline list refreshes itself.
-const NEWS_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub const NEWS_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
-/// Placement updates coalesce for this long before hitting the state file.
-const PLACEMENT_DEBOUNCE: Duration = Duration::from_millis(500);
-
-/// Symbols whose news window is currently open (process-wide, all apps). Guards the
-/// state-file upsert at open time: an already-open window manages its own entry.
-/// The open news windows by symbol (their handles, so a workspace switch can close
-/// them; the symbols double as the "already open" check).
-static OPEN_NEWS: std::sync::Mutex<Option<HashMap<String, WindowHandle>>> =
-    std::sync::Mutex::new(None);
-
-/// The newspaper glyph shown at the start of each quote-sheet row; pressing it opens
-/// the symbol's news window (stroke-only SVG in the house icon style, like Rune's
-/// `themes/opencode` catalog: no `fill` — a stroked path doesn't fill — and
-/// `currentColor` strokes).
+/// The newspaper glyph shown at the start of each quote row (stroke-only SVG in
+/// the house icon style, like Rune's `themes/opencode` catalog: no `fill` — a
+/// stroked path doesn't fill — and `currentColor` strokes).
 pub static NEWS_ICON: Icon = Icon {
     name: "news",
     view: 24.0,
     body: r#"<path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 14h-8M15 18h-5M10 6h8v4h-8V6Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// Runs `f` over the registry of open news-window symbols.
-fn with_open<R>(f: impl FnOnce(&mut HashMap<String, WindowHandle>) -> R) -> R {
-    let mut guard = OPEN_NEWS.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(HashMap::new))
-}
+/// Symbols whose news pane was asked for from outside the panel (a chart window's
+/// *News* button); the panel's poll drains this queue and opens the panes.
+static NEWS_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Closes every open news window (a workspace switch); returns how many were open.
-pub fn close_all() -> usize {
-    let handles = with_open(std::mem::take);
-    for (symbol, handle) in &handles {
-        handle.close();
-        let _ = symbol;
+/// Asks the Market Watch panel to open the symbol's news pane.
+pub fn request_open(symbol: String) {
+    let mut queue = NEWS_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !queue.iter().any(|s| s == &symbol) {
+        queue.push(symbol);
     }
-    handles.len()
 }
 
-/// How many news windows are open (workspace switches wait for them to close).
-pub fn open_count() -> usize {
-    with_open(|open| open.len())
+/// Takes the news-pane open requests queued since the last call.
+pub fn take_requests() -> Vec<String> {
+    std::mem::take(&mut *NEWS_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// How the news pane lands its background-fetch results on the UI thread: the host
+/// routes `apply` to the pane's state for `symbol`.
+pub trait NewsHost: Clone + Send + 'static {
+    fn land(&self, symbol: &str, apply: Box<dyn FnOnce(&mut NewsState) + Send>);
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,7 +82,7 @@ pub struct Article {
     pub body: ArticleBody,
 }
 
-/// State of one news window.
+/// State of one news pane.
 pub struct NewsState {
     pub symbol: String,
     pub items: Vec<NewsItem>,
@@ -99,21 +90,14 @@ pub struct NewsState {
     /// Bumped on every fetch so late answers from a previous cycle are dropped.
     generation: u64,
     last_refresh: Option<Instant>,
-    /// Latest window placement, for the state file (`None` until reported).
-    window: Option<persist::WindowBox>,
-    window_at: Option<Instant>,
     /// The article currently open in the reading view (`None`: the headline list).
     pub article: Option<Article>,
-    /// Set by `on_quit` so `on_close` keeps the state-file entry when the app quits.
-    quitting: bool,
-    /// Last state-file error, shown in the status line.
+    /// Last fetch/save error, shown in the status line.
     pub save_error: Option<String>,
-    /// This app's own handle, used to land fetch results; `None` in tests.
-    handle: Option<AppHandle<NewsState>>,
 }
 
 impl NewsState {
-    fn new(handle: Option<AppHandle<NewsState>>, symbol: String) -> NewsState {
+    pub fn new(symbol: String) -> NewsState {
         NewsState {
             symbol,
             items: Vec::new(),
@@ -121,41 +105,47 @@ impl NewsState {
             generation: 0,
             last_refresh: None,
             article: None,
-            window: None,
-            window_at: None,
-            quitting: false,
             save_error: None,
-            handle,
         }
     }
 
+    /// Whether the headline list is due for a refresh (never refreshed, or the
+    /// interval has elapsed).
+    pub fn refresh_due(&self) -> bool {
+        self.last_refresh
+            .map(|t| t.elapsed() >= NEWS_INTERVAL)
+            .unwrap_or(true)
+    }
+
     /// Opens a headline in the in-app reading view and fetches its text.
-    pub fn read(&mut self, item: &NewsItem) {
+    pub fn read(&mut self, item: &NewsItem, host: &impl NewsHost) {
         self.article = Some(Article {
             title: item.title.clone(),
             link: item.link.clone(),
             body: ArticleBody::Loading,
         });
 
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
+        let host = host.clone();
         let link = item.link.clone();
+        let symbol = self.symbol.clone();
         std::thread::spawn(move || {
             let result = provider::fetch_article(&link);
-            handle.update(move |s: &mut NewsState, tx: &mut Tx| {
-                let Some(article) = &mut s.article else {
-                    return;
-                };
-                if article.link != link {
-                    return; // another article was opened meanwhile
-                }
-                article.body = match result {
-                    Ok(text) => ArticleBody::Ready(text),
-                    Err(error) => ArticleBody::Error(error),
-                };
-                tx.instant();
-            });
+            let link = link.clone();
+            host.land(
+                &symbol,
+                Box::new(move |s: &mut NewsState| {
+                    let Some(article) = &mut s.article else {
+                        return;
+                    };
+                    if article.link != link {
+                        return; // another article was opened meanwhile
+                    }
+                    article.body = match result {
+                        Ok(text) => ArticleBody::Ready(text),
+                        Err(error) => ArticleBody::Error(error),
+                    };
+                }),
+            );
         });
     }
 
@@ -164,168 +154,61 @@ impl NewsState {
         self.article = None;
     }
 
-    /// Starts a refresh cycle on a background thread (called from poll and handlers).
-    pub fn refresh(&mut self) {
+    /// Starts a refresh cycle on a background thread (called from the host's poll
+    /// and the pane's Refresh button).
+    pub fn refresh(&mut self, host: &impl NewsHost) {
         self.generation += 1;
         self.status = NewsStatus::Loading;
         self.last_refresh = Some(Instant::now());
 
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
+        let host = host.clone();
         let generation = self.generation;
         let symbol = self.symbol.clone();
         std::thread::spawn(move || {
             let result = provider::provider().fetch_news(&symbol);
-            handle.update(move |s: &mut NewsState, tx: &mut Tx| {
-                if s.generation != generation {
-                    return; // a newer refresh cycle superseded this fetch
-                }
-                match result {
-                    Ok(items) => {
-                        s.items = items;
-                        s.status = NewsStatus::Ready;
+            host.land(
+                &symbol,
+                Box::new(move |s: &mut NewsState| {
+                    if s.generation != generation {
+                        return; // a newer refresh cycle superseded this fetch
                     }
-                    Err(error) => s.status = NewsStatus::Error(error),
-                }
-                tx.wake_after(NEWS_INTERVAL);
-            });
+                    match result {
+                        Ok(items) => {
+                            s.items = items;
+                            s.status = NewsStatus::Ready;
+                        }
+                        Err(error) => s.status = NewsStatus::Error(error),
+                    }
+                }),
+            );
         });
     }
 }
 
-/// Saves the window's placement to the state file, debounced through `poll`.
-fn news_placement(s: &mut NewsState, placement: WindowPlacement, tx: &mut Tx) -> bool {
-    s.window = Some(persist::WindowBox::from_placement(&placement));
-    if s.window_at.is_none() {
-        s.window_at = Some(Instant::now());
-        tx.wake_after(PLACEMENT_DEBOUNCE);
-    }
-    false
+/// A pane action routed into the host's state.
+pub type NewsAction<S> = Rc<dyn Fn(&mut S)>;
+/// The headline-click action (it carries the story to open).
+pub type NewsRead<S> = Rc<dyn Fn(&mut S, &NewsItem)>;
+
+/// The pane's actions, routed to the host's state (the pane is embedded, so its
+/// handlers take the host state type `S`).
+pub struct NewsRoutes<S: 'static> {
+    pub read: NewsRead<S>,
+    pub close_article: NewsAction<S>,
+    pub refresh: NewsAction<S>,
 }
 
-/// Saves the window's size and scale when they change (the Wayland path: no
-/// positions are observable there, so `on_placement` never fires).
-fn news_geometry(s: &mut NewsState, geometry: WindowGeometry, tx: &mut Tx) -> bool {
-    let size = [geometry.physical_size.0, geometry.physical_size.1];
-    let updated = match s.window {
-        Some(window) => window.with_geometry(size, geometry.scale_factor, geometry.maximized),
-        None => persist::WindowBox::default().with_geometry(
-            size,
-            geometry.scale_factor,
-            geometry.maximized,
-        ),
-    };
-    if s.window.as_ref() == Some(&updated) {
-        return false; // only the output changed; nothing to save
-    }
-    s.window = Some(updated);
-    if s.window_at.is_none() {
-        s.window_at = Some(Instant::now());
-        tx.wake_after(PLACEMENT_DEBOUNCE);
-    }
-    false
-}
-
-/// Flushes a settled placement change to the state file; re-arms the news timer.
-fn news_poll(s: &mut NewsState, _clock: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
-    if let Some(changed_at) = s.window_at {
-        let elapsed = changed_at.elapsed();
-        if elapsed < PLACEMENT_DEBOUNCE {
-            tx.wake_after(PLACEMENT_DEBOUNCE - elapsed);
-        } else {
-            s.window_at = None;
-            if let Some(window) = s.window {
-                s.save_error = persist::upsert_news(&s.symbol, window).err();
-                changed = true;
-            }
+impl<S: 'static> Clone for NewsRoutes<S> {
+    fn clone(&self) -> Self {
+        NewsRoutes {
+            read: Rc::clone(&self.read),
+            close_article: Rc::clone(&self.close_article),
+            refresh: Rc::clone(&self.refresh),
         }
     }
-    let elapsed = s.last_refresh.map(|t| t.elapsed()).unwrap_or(NEWS_INTERVAL);
-    if elapsed >= NEWS_INTERVAL {
-        s.refresh();
-        return true;
-    }
-    tx.wake_after(NEWS_INTERVAL - elapsed);
-    changed
 }
 
-/// The window closed: drop its state-file entry, unless the whole app is quitting —
-/// then the window should reopen on the next launch.
-fn news_closed(s: &mut NewsState, _tx: &mut Tx) {
-    with_open(|open| open.remove(&s.symbol));
-    if s.quitting || rune::quitting() {
-        return;
-    }
-    s.save_error = persist::remove_news(&s.symbol).err();
-}
-
-/// Builds the news app for one symbol. With `persist_state` the window's placement and
-/// open-ness are saved to the state file; headless runs pass `false`.
-fn app_for(symbol: &str, persist_state: bool) -> App<NewsState> {
-    // AppSpec::new takes a `&'static str`: one small leak per news window (bounded by
-    // the symbols a user follows in a session).
-    let title: &'static str = Box::leak(format!("RustyTrade — News: {symbol}").into_boxed_str());
-    let spec = AppSpec {
-        poll: Some(news_poll),
-        ..AppSpec::new(title, (520.0, 640.0), || unreachable!(), window_view)
-    };
-    // Immediate keyboard dispatch: an at-rest window draws no frames, so batched
-    // input would wait for the next poll wake.
-    let mut app =
-        theme::decorate(App::new(spec)).keyboard_dispatch(rune::KeyboardDispatch::Immediate);
-    if persist_state {
-        app = app
-            .on_placement(news_placement)
-            .on_window_geometry(news_geometry)
-            .on_quit(|s: &mut NewsState, _| s.quitting = true)
-            .on_close(news_closed);
-    }
-    let handle = app.handle();
-    let init_handle = handle.clone();
-    let init_symbol = symbol.to_string();
-    app.init(move || {
-        let mut state = NewsState::new(Some(init_handle), init_symbol);
-        state.refresh();
-        state
-    })
-}
-
-/// Opens the news window for a symbol. One window per symbol: a repeated open is a
-/// no-op (`open_window` skips an open key). When the window is not already open, the
-/// state file gains an entry — with the restored placement if one is given — so the
-/// window survives relaunches.
-/// Opens the news window for a symbol; with `focus` the window takes keyboard
-/// focus (user-initiated opens; restored ones open without stealing it).
-pub fn open_window(symbol: String, placement: Option<persist::WindowBox>, focus: bool) {
-    if with_open(|open| open.contains_key(&symbol)) {
-        return; // already open; its own app keeps the state-file entry current
-    }
-    let key = format!("news-{symbol}");
-    // No placement given: reuse the window's last saved one, if any.
-    let placement = placement.or_else(|| persist::news_window(&symbol));
-    let mut spec = rune::WindowSpec::from_app(&key, app_for(&symbol, true));
-    if !focus {
-        spec = spec.inactive();
-    }
-    if let Some(window) = placement
-        && !window.is_unset()
-    {
-        if window.position.is_some() {
-            spec = spec.window_placement(window.as_placement());
-        } else {
-            spec.options.physical_size = Some((window.size[0], window.size[1]));
-        }
-    }
-    let handle = rune::open_window(spec);
-    with_open(|open| open.insert(symbol.clone(), handle));
-    if let Err(error) = persist::upsert_news(&symbol, placement.unwrap_or_default()) {
-        eprintln!("rustytrade: {error}");
-    }
-}
-
-fn status_line(s: &NewsState) -> String {
+pub(crate) fn status_line(s: &NewsState) -> String {
     if let Some(error) = &s.save_error {
         return format!("State save failed: {error}");
     }
@@ -336,11 +219,9 @@ fn status_line(s: &NewsState) -> String {
     }
 }
 
-/// The news window's whole view.
-pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
-    let k = Kit::neutral(theme::dark(cx.system_dark()));
-    let [top, right, bottom, left] = cx.safe_area();
-
+/// The pane's whole view (the host supplies the padding/fill around it through the
+/// pane area; the pane itself is a full-height column).
+pub fn pane<S: 'static>(s: &NewsState, k: &Kit, routes: &NewsRoutes<S>) -> El {
     let title = text(format!("News — {}", s.symbol))
         .key("news-title")
         .font(type_::TITLE)
@@ -351,8 +232,11 @@ pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
         .color(k.c.text_muted);
 
     let refresh = Button::new("Refresh")
-        .on_press(NewsState::refresh)
-        .build(&k);
+        .on_press({
+            let routes = routes.clone();
+            move |s: &mut S| (routes.refresh)(s)
+        })
+        .build(k);
 
     let header = row()
         .w_full()
@@ -362,12 +246,7 @@ pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
         .child(status)
         .child(refresh);
 
-    let mut body = col()
-        .w_full()
-        .h_full()
-        .gap(10.0)
-        .fill(theme::page_fill(&k))
-        .child(header);
+    let mut body = col().w_full().h_full().gap(10.0).child(header);
 
     // One keyed child swaps between the headline list and the reading view: Rune's tree
     // diff replaces a keyed subtree wholesale, while unkeyed root children with changed
@@ -379,8 +258,8 @@ pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
             .grow(1.0)
             .min_h(0.0)
             .gap(10.0)
-            .child(reading_header(s, article, &k))
-            .child(reading_pane(article, &k)),
+            .child(reading_header(s, article, k, routes))
+            .child(reading_pane(article, k)),
         None => col()
             .key("news-content")
             .w_full()
@@ -401,7 +280,7 @@ pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
                     .scroll(rune::ScrollSpec {
                         stick_bottom: false,
                     })
-                    .children(headline_rows(s, &k)),
+                    .children(headline_rows(s, k, routes)),
             )
             .child(
                 text("Click a headline to read it here — it no longer opens a browser tab")
@@ -424,23 +303,28 @@ pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
     col()
         .w_full()
         .h_full()
-        .fill(theme::page_fill(&k)) // root fill: Rune's window clear color comes from here
-        .pt(16.0 + top)
-        .pr(16.0 + right)
-        .pb(16.0 + bottom)
-        .pl(16.0 + left)
+        .fill(k.c.bg_deep) // the pane sits on the page fill of its host
+        .padding(12.0)
         .child(body)
 }
 
 /// The reading view's header: back to the list, article title, open in browser.
-fn reading_header(s: &NewsState, article: &Article, k: &Kit) -> El {
+fn reading_header<S: 'static>(
+    s: &NewsState,
+    article: &Article,
+    k: &Kit,
+    routes: &NewsRoutes<S>,
+) -> El {
     let back = Button::new("← Headlines")
-        .on_press(NewsState::close_article)
+        .on_press({
+            let routes = routes.clone();
+            move |s: &mut S| (routes.close_article)(s)
+        })
         .build(k)
         .key("article-back");
     let link = article.link.clone();
     let browser = Button::new("Browser")
-        .on_press_tx(move |_: &mut NewsState, tx: &mut Tx| {
+        .on_press_tx(move |_: &mut S, tx: &mut Tx| {
             let _ = tx.open_url(&link);
         })
         .build(k);
@@ -521,7 +405,7 @@ fn reading_pane(article: &Article, k: &Kit) -> El {
 }
 
 /// One row per story: clickable title (opens the article), publisher and date under it.
-fn headline_rows(s: &NewsState, k: &Kit) -> Vec<El> {
+fn headline_rows<S: 'static>(s: &NewsState, k: &Kit, routes: &NewsRoutes<S>) -> Vec<El> {
     match &s.status {
         NewsStatus::Loading if s.items.is_empty() => {
             vec![text("Loading…").font(k.ty.text_small).color(k.c.text_muted)]
@@ -535,22 +419,23 @@ fn headline_rows(s: &NewsState, k: &Kit) -> Vec<El> {
             .items
             .iter()
             .enumerate()
-            .map(|(i, item)| headline_row(i, item, k))
+            .map(|(i, item)| headline_row(i, item, k, routes))
             .collect(),
     }
 }
 
-fn headline_row(index: usize, item: &NewsItem, k: &Kit) -> El {
+fn headline_row<S: 'static>(index: usize, item: &NewsItem, k: &Kit, routes: &NewsRoutes<S>) -> El {
     let click_item = item.clone(); // the closure captures its own copy
     let day = time::format_date(item.time.div_euclid(86_400));
     let time_of_day = time::format_timestamp(item.time, true);
+    let routes = routes.clone();
     col()
         .key(format!("news-item{index}"))
         .w_full()
         .padding(8.0)
         .gap(2.0)
         .radius(k.radius.sm)
-        .on_press(move |s: &mut NewsState| s.read(&click_item))
+        .on_press(move |s: &mut S| (routes.read)(s, &click_item))
         .child(text(&item.title).font(k.ty.ui).color(k.c.text_base).wrap())
         .child(
             text(format!("{} · {} {}", item.publisher, day, time_of_day))
@@ -559,13 +444,33 @@ fn headline_row(index: usize, item: &NewsItem, k: &Kit) -> El {
         )
 }
 
+/// The pane's view for a `NewsState`-typed runtime (headless tests): the routes
+/// act on the state directly, with landings dropped.
 #[cfg(test)]
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    /// A host that drops every landing (the tests apply their own results).
+    #[derive(Clone, Default)]
+    pub struct HeadlessHost;
+
+    impl NewsHost for HeadlessHost {
+        fn land(&self, _symbol: &str, _apply: Box<dyn FnOnce(&mut NewsState) + Send>) {}
+    }
+
+    pub fn pane_view(s: &NewsState, cx: &mut rune::Cx<NewsState>) -> El {
+        let k = Kit::neutral(crate::theme::dark(cx.system_dark()));
+        let routes = NewsRoutes {
+            read: Rc::new(|s: &mut NewsState, item: &NewsItem| s.read(item, &HeadlessHost)),
+            close_article: Rc::new(|s: &mut NewsState| s.close_article()),
+            refresh: Rc::new(|s: &mut NewsState| s.refresh(&HeadlessHost)),
+        };
+        pane(s, &k, &routes)
+    }
+
     fn ready_state() -> NewsState {
-        let mut state = NewsState::new(None, "AAPL".to_string());
+        let mut state = NewsState::new("AAPL".to_string());
         state.items = vec![NewsItem {
             title: "Apple beats earnings".into(),
             publisher: "Reuters".into(),
@@ -577,10 +482,10 @@ mod tests {
     }
 
     #[test]
-    fn the_news_window_renders_its_headlines() {
+    fn the_news_pane_renders_its_headlines() {
         let mut rt = Runtime::new(
             ready_state(),
-            window_view,
+            pane_view,
             (520.0, 640.0),
             Env::new(true, 1.0),
         );
@@ -604,8 +509,8 @@ mod tests {
     #[test]
     fn an_empty_list_says_so_and_errors_render() {
         let mut rt = Runtime::new(
-            NewsState::new(None, "BOGUS".to_string()),
-            window_view,
+            NewsState::new("BOGUS".to_string()),
+            pane_view,
             (520.0, 640.0),
             Env::new(true, 1.0),
         );
@@ -632,25 +537,19 @@ mod tests {
     }
 
     #[test]
-    fn the_poll_rearms_and_keeps_the_placement_debounce() {
-        let mut rt = Runtime::new(
-            NewsState::new(None, "AAPL".to_string()),
-            window_view,
-            (520.0, 640.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        // Nothing scheduled yet: poll arms the news timer without touching state.
-        rt.update(|s, _| s.last_refresh = None);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.status, NewsStatus::Loading);
+    fn refresh_due_immediately_after_creation_then_on_the_interval() {
+        let state = NewsState::new("AAPL".to_string());
+        assert!(state.refresh_due(), "a fresh pane fetches right away");
+        let mut state = ready_state();
+        state.refresh(&HeadlessHost);
+        assert!(!state.refresh_due(), "just refreshed");
     }
 
     #[test]
     fn clicking_a_headline_opens_the_in_app_reading_view() {
         let mut rt = Runtime::new(
             ready_state(),
-            window_view,
+            pane_view,
             (520.0, 640.0),
             Env::new(false, 1.0),
         );
@@ -720,7 +619,7 @@ mod tests {
             link: "https://finance.yahoo.com/a".into(),
             body: ArticleBody::Error("article read failed".into()),
         });
-        let mut rt = Runtime::new(state, window_view, (520.0, 640.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(state, pane_view, (520.0, 640.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let texts: Vec<String> = rt
             .elements()
@@ -748,7 +647,7 @@ mod tests {
             link: "https://finance.yahoo.com/a".into(),
             body: ArticleBody::Ready("Old article.".into()),
         });
-        let mut rt = Runtime::new(state, window_view, (520.0, 640.0), Env::new(false, 1.0));
+        let mut rt = Runtime::new(state, pane_view, (520.0, 640.0), Env::new(false, 1.0));
         rt.frame(0.0);
         // A fetch result for the stale link does not replace the current article.
         rt.update(|s, _| {
@@ -765,5 +664,17 @@ mod tests {
             .filter_map(|e| e.text.clone())
             .collect();
         assert!(texts.iter().any(|t| t == "New article."), "{texts:?}");
+    }
+
+    #[test]
+    fn news_requests_dedupe_and_drain() {
+        request_open("AAPL".into());
+        request_open("AAPL".into());
+        request_open("MSFT".into());
+        assert_eq!(
+            take_requests(),
+            vec!["AAPL".to_string(), "MSFT".to_string()]
+        );
+        assert!(take_requests().is_empty(), "drained once");
     }
 }

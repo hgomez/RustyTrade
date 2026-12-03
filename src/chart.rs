@@ -1525,7 +1525,7 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         .child(
             Button::new("News")
                 .on_press(|s: &mut ChartState| {
-                    crate::news::open_window(s.symbol.clone(), None, true);
+                    crate::news::request_open(s.symbol.clone());
                 })
                 .build(k),
         )

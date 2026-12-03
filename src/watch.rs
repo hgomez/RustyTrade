@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -142,8 +143,14 @@ pub struct State {
     panel: Panel,
     /// Chart windows restored from the state file, opened by the first `poll`.
     pending_charts: Vec<persist::SavedChart>,
-    /// News windows restored from the state file, opened by the first `poll`.
-    pending_news: Vec<(String, persist::WindowBox)>,
+    /// News panes embedded in this panel's pane area (one per symbol).
+    panes: Vec<news::NewsState>,
+    /// The shown news pane (its symbol; `None`: the first pane).
+    active_pane: Option<String>,
+    /// The pane area's split ratio (table share), dragged by the divider.
+    pane_split: f32,
+    /// News symbols restored from the workspace, opened as panes by the first `poll`.
+    pending_news: Vec<String>,
     /// Secondary Market Watch panels restored from the workspace, opened by the
     /// first `poll` (the primary drives their reopening).
     pending_panels: Vec<persist::SavedQuote>,
@@ -214,6 +221,9 @@ impl State {
             table_focus_pending: true,
             panel: Panel::Primary,
             pending_charts: Vec::new(),
+            panes: Vec::new(),
+            active_pane: None,
+            pane_split: 0.5,
             pending_news: Vec::new(),
             pending_panels: Vec::new(),
             pending_lists: Vec::new(),
@@ -318,11 +328,7 @@ impl State {
                 .iter()
                 .map(|sheet| PathBuf::from(&sheet.path))
                 .collect();
-            state.pending_news = saved
-                .news
-                .iter()
-                .map(|news| (news.symbol.clone(), news.window))
-                .collect();
+            state.pending_news = saved.news.iter().map(|news| news.symbol.clone()).collect();
         }
         state
     }
@@ -331,6 +337,71 @@ impl State {
     /// it writes the watchlist symbols and the workspace's open-list set).
     fn is_primary(&self) -> bool {
         self.panel == Panel::Primary
+    }
+}
+
+impl State {
+    /// The news pane for `symbol`, if open in this panel.
+    fn news_pane_mut(&mut self, symbol: &str) -> Option<&mut news::NewsState> {
+        self.panes.iter_mut().find(|pane| pane.symbol == symbol)
+    }
+
+    /// The symbol of the shown news pane.
+    fn active_pane_key(&self) -> Option<String> {
+        match &self.active_pane {
+            Some(symbol) if self.panes.iter().any(|p| p.symbol == *symbol) => Some(symbol.clone()),
+            _ => self.panes.last().map(|p| p.symbol.clone()),
+        }
+    }
+}
+
+/// Opens (or activates) the news pane for `symbol` in this panel. The primary
+/// panel persists its pane set in the workspace; secondaries are session-only.
+pub fn open_news_pane(s: &mut State, symbol: String) {
+    if !s.panes.iter().any(|p| p.symbol == symbol) {
+        let mut pane = news::NewsState::new(symbol.clone());
+        pane.refresh(&WatchHost(s.handle.clone()));
+        s.panes.push(pane);
+        if s.is_primary()
+            && s.handle.is_some()
+            && let Err(error) = persist::upsert_news(&symbol, persist::WindowBox::default())
+        {
+            s.save_error = Some(error);
+        }
+    }
+    s.active_pane = Some(symbol);
+}
+
+/// Closes the news pane for `symbol` (the shown one falls back to the last pane).
+pub fn close_news_pane(s: &mut State, symbol: &str) {
+    s.panes.retain(|pane| pane.symbol != symbol);
+    if s.active_pane.as_deref() == Some(symbol) {
+        s.active_pane = s.panes.last().map(|pane| pane.symbol.clone());
+    }
+    if s.is_primary()
+        && s.handle.is_some()
+        && let Err(error) = persist::remove_news(symbol)
+    {
+        s.save_error = Some(error);
+    }
+}
+
+/// The host seam that lands a news pane's fetch results into this window's state.
+#[derive(Clone)]
+struct WatchHost(Option<AppHandle<State>>);
+
+impl news::NewsHost for WatchHost {
+    fn land(&self, symbol: &str, apply: Box<dyn FnOnce(&mut news::NewsState) + Send>) {
+        let Some(handle) = &self.0 else {
+            return; // headless: landings are dropped (tests apply their own)
+        };
+        let symbol = symbol.to_string();
+        handle.update(move |s: &mut State, tx: &mut Tx| {
+            if let Some(pane) = s.news_pane_mut(&symbol) {
+                apply(pane);
+            }
+            tx.instant();
+        });
     }
 }
 
@@ -676,7 +747,7 @@ fn begin_workspace_switch(
     if s.switching.is_some() || name == s.workspace {
         return;
     }
-    let closing = chart::close_all() + news::close_all() + close_secondaries();
+    let closing = chart::close_all() + close_secondaries();
     s.switching = Some(WorkspaceSwitch {
         old_name: s.workspace.clone(),
         snapshot,
@@ -686,17 +757,16 @@ fn begin_workspace_switch(
     if s.is_primary() {
         s.lists[0] = List::watchlist(target.watchlist);
         s.active = 0;
+        // The target workspace's news panes replace these ones.
+        s.panes.clear();
+        s.active_pane = None;
         s.pending_lists = target
             .sheets
             .iter()
             .map(|sheet| PathBuf::from(&sheet.path))
             .collect();
         s.pending_charts = target.charts;
-        s.pending_news = target
-            .news
-            .iter()
-            .map(|news| (news.symbol.clone(), news.window))
-            .collect();
+        s.pending_news = target.news.iter().map(|news| news.symbol.clone()).collect();
         s.pending_panels = target.quotes;
     }
     // Add flows and dialogs target the lists being left behind: drop them.
@@ -890,7 +960,7 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         // close hooks run, so the counts meet at zero when everything has closed.
         switch.closing = switch
             .closing
-            .saturating_sub(chart::open_count() + news::open_count() + secondary_count());
+            .saturating_sub(chart::open_count() + secondary_count());
         if switch.closing == 0 {
             finish_workspace_switch(s);
             changed = true;
@@ -920,14 +990,31 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    // News windows restored from the state file open once, after launch; open_window
-    // re-records their saved geometry in the state file.
+    // News panes restored from the workspace open once, after launch.
     if !s.pending_news.is_empty() {
         let pending = std::mem::take(&mut s.pending_news);
-        for (symbol, window) in pending {
-            news::open_window(symbol, Some(window), false);
+        for symbol in pending {
+            if !s.panes.iter().any(|pane| pane.symbol == symbol) {
+                let mut pane = news::NewsState::new(symbol.clone());
+                pane.refresh(&WatchHost(s.handle.clone()));
+                s.panes.push(pane);
+            }
         }
         changed = true;
+    }
+    // News panes asked for from outside the panel (chart windows' *News* button):
+    // only the primary drains the queue, so one request opens one pane.
+    if s.is_primary() {
+        for symbol in news::take_requests() {
+            open_news_pane(s, symbol);
+        }
+    }
+    // Refresh the news panes whose headline list is due.
+    for pane in &mut s.panes {
+        if pane.refresh_due() {
+            pane.refresh(&WatchHost(s.handle.clone()));
+            changed = true;
+        }
     }
     // Lists changed (membership or open set): save per panel.
     if s.lists_dirty {
@@ -1443,9 +1530,7 @@ fn request_news(s: &mut State) {
         return;
     }
     s.last_news = Some(symbol.clone());
-    if s.handle.is_some() {
-        news::open_window(symbol, None, false);
-    }
+    open_news_pane(s, symbol);
 }
 
 /// Delete on the table: asks to remove the selected rows (or the keyboard
@@ -1572,6 +1657,78 @@ fn list_tabs(s: &State, k: &Kit) -> El {
         .h(36.0)
 }
 
+/// The pane area: one tab per news pane and the shown pane's content.
+fn pane_area(s: &State, k: &Kit) -> El {
+    let Some(active) = s.active_pane_key() else {
+        return col().key("pane-area").w_full().h_full();
+    };
+    let tabs: Vec<TabItem<State>> = s
+        .panes
+        .iter()
+        .map(|pane| {
+            TabItem::new(pane.symbol.clone(), format!("News — {}", pane.symbol))
+                .icon(&news::NEWS_ICON)
+        })
+        .collect();
+    let strip = TabStrip::new("pane-tabs", TabOrientation::Horizontal)
+        .tabs(tabs)
+        .active(Some(&active))
+        .on_select(|s: &mut State, id, _| s.active_pane = Some(id.to_string()))
+        .on_close(|s: &mut State, id, _| close_news_pane(s, id))
+        .build(k)
+        // The strip grows to fill its column otherwise: hold it to one row of tabs.
+        .grow(0.0)
+        .h(32.0);
+
+    let content = s
+        .panes
+        .iter()
+        .find(|pane| pane.symbol == active)
+        .map(|pane| {
+            let routes = news_routes(&pane.symbol, s.handle.clone());
+            news::pane(pane, k, &routes)
+        })
+        .unwrap_or_else(|| col().key("pane-empty").w_full().h_full());
+
+    col()
+        .key("pane-area")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(strip)
+        .child(content.grow(1.0).min_h(0.0))
+}
+
+/// The pane's routed actions: each closure finds its pane in the host's state.
+fn news_routes(symbol: &str, handle: Option<AppHandle<State>>) -> news::NewsRoutes<State> {
+    let symbol = symbol.to_string();
+    let host = WatchHost(handle);
+    news::NewsRoutes {
+        read: {
+            let (symbol, host) = (symbol.clone(), host.clone());
+            Rc::new(move |s: &mut State, item: &provider::NewsItem| {
+                if let Some(pane) = s.news_pane_mut(&symbol) {
+                    pane.read(item, &host);
+                }
+            })
+        },
+        close_article: {
+            let symbol = symbol.clone();
+            Rc::new(move |s: &mut State| {
+                if let Some(pane) = s.news_pane_mut(&symbol) {
+                    pane.close_article();
+                }
+            })
+        },
+        refresh: Rc::new(move |s: &mut State| {
+            if let Some(pane) = s.news_pane_mut(&symbol) {
+                pane.refresh(&host);
+            }
+        }),
+    }
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(theme::dark(cx.system_dark()));
     let mut layer = Vec::new();
@@ -1618,13 +1775,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let bar = toolbar(s, &k, &mut layer);
 
-    let body = col()
+    let market = col()
+        .key("market")
         .w_full()
         .h_full()
+        .min_w(0.0)
         .gap(12.0)
-        .fill(theme::page_fill(&k))
-        .child(bar)
-        .child(list_tabs(s, &k))
         .child(
             row()
                 .w_full()
@@ -1646,6 +1802,29 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .clip_rounded(k.radius.md)
                 .child(sheet::table(s, &k)),
         );
+
+    // With panes open the window splits: the list on the left, the pane area
+    // (tab strip + shown pane) on the right. Without panes the list spans it all.
+    let body_content = if s.panes.is_empty() {
+        market
+    } else {
+        rune_kit::shell::SplitPane::horizontal(s.pane_split, market, pane_area(s, &k))
+            .key("pane-split")
+            .min_sizes(360.0, 280.0)
+            .on_change(|s: &mut State, ratio| {
+                s.pane_split = ratio;
+            })
+            .build(&k)
+    };
+
+    let body = col()
+        .w_full()
+        .h_full()
+        .gap(12.0)
+        .fill(theme::page_fill(&k))
+        .child(bar)
+        .child(list_tabs(s, &k))
+        .child(body_content);
 
     let body = padded(body);
 
@@ -3079,7 +3258,131 @@ mod news_key_tests {
             Some("^FCHI"),
             "n opened the cursored row's news"
         );
-        // The news window itself only opens in a live app (never headless).
-        assert!(news::open_count() == 0, "headless runs open no window");
+    }
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::*;
+    use rune::{Env, Key, Mods, Runtime};
+
+    #[test]
+    fn opening_a_news_pane_creates_activates_and_dedupes() {
+        let mut state = State::new(None);
+        state.refresh_due = false;
+
+        open_news_pane(&mut state, "AAPL".into());
+        assert_eq!(state.panes.len(), 1);
+        assert_eq!(state.active_pane.as_deref(), Some("AAPL"));
+
+        // Opening it again only activates it.
+        open_news_pane(&mut state, "AAPL".into());
+        assert_eq!(state.panes.len(), 1);
+        assert_eq!(state.active_pane.as_deref(), Some("AAPL"));
+
+        // A second symbol is added and becomes the shown pane.
+        open_news_pane(&mut state, "MSFT".into());
+        assert_eq!(state.panes.len(), 2);
+        assert_eq!(state.active_pane.as_deref(), Some("MSFT"));
+
+        // Closing it falls back to the remaining pane.
+        close_news_pane(&mut state, "MSFT");
+        assert_eq!(state.panes.len(), 1);
+        assert_eq!(state.active_pane.as_deref(), Some("AAPL"));
+
+        // Headless runs never touch the state file.
+        assert_eq!(state.save_error, None);
+    }
+
+    #[test]
+    fn the_n_key_opens_a_rendered_news_pane() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll);
+        rt.on_key = Some(app_key);
+        rt.frame(0.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.lists[0].table.select("AAPL"));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("n".into()),
+            mods: Mods::default(),
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.panes.len(), 1, "the pane opened");
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "News — AAPL"),
+            "the pane is rendered: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Click a headline to read it here — it no longer opens a browser tab"),
+            "the headline list is mounted: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_news_request_from_a_chart_opens_the_pane_in_the_primary() {
+        let mut state = State::new(None);
+        state.refresh_due = false;
+        news::request_open("MSFT".into());
+        // The request rides until the panel's poll drains it.
+        poll(&mut state, 0.0, &mut Tx::default());
+        assert_eq!(
+            state
+                .panes
+                .iter()
+                .map(|p| p.symbol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["MSFT"],
+            "the queued request opened the pane"
+        );
+        assert!(news::take_requests().is_empty(), "drained");
+    }
+
+    #[test]
+    fn a_workspace_switch_replaces_the_news_panes() {
+        let mut state = State::new(None);
+        open_news_pane(&mut state, "AAPL".into());
+        let target = persist::Workspace {
+            news: vec![persist::SavedNews {
+                symbol: "MSFT".into(),
+                window: persist::WindowBox::default(),
+                range_index: None,
+                custom: None,
+                analysis: None,
+            }],
+            ..persist::Workspace::default()
+        };
+        begin_workspace_switch(
+            &mut state,
+            "Swing".into(),
+            persist::Workspace::default(),
+            target,
+        );
+        state.switching.as_mut().expect("switching").closing = 0;
+        poll(&mut state, 0.0, &mut Tx::default());
+        assert_eq!(state.workspace, "Swing");
+        assert_eq!(
+            state
+                .panes
+                .iter()
+                .map(|p| p.symbol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["MSFT"],
+            "the target workspace's news panes replaced the old ones"
+        );
     }
 }
