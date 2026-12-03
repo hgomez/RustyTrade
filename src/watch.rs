@@ -1246,7 +1246,11 @@ pub fn app_for(panel: Panel, live: bool) -> App<State> {
         on_key: Some(app_key),
         ..AppSpec::new(title, (1080.0, 640.0), || unreachable!(), view)
     };
-    let mut app = theme::decorate(App::new(spec));
+    // Keyboard input must not wait for the next frame: Rune draws none while the
+    // app is at rest (poll only wakes on the 30 s refresh), so the default batched
+    // dispatch would leave keys dead for up to a refresh cycle after launch.
+    let mut app =
+        theme::decorate(App::new(spec)).keyboard_dispatch(rune::KeyboardDispatch::Immediate);
     if live {
         app = app
             .on_placement(app_placement)

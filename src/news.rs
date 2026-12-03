@@ -271,7 +271,10 @@ fn app_for(symbol: &str, persist_state: bool) -> App<NewsState> {
         poll: Some(news_poll),
         ..AppSpec::new(title, (520.0, 640.0), || unreachable!(), window_view)
     };
-    let mut app = theme::decorate(App::new(spec));
+    // Immediate keyboard dispatch: an at-rest window draws no frames, so batched
+    // input would wait for the next poll wake.
+    let mut app =
+        theme::decorate(App::new(spec)).keyboard_dispatch(rune::KeyboardDispatch::Immediate);
     if persist_state {
         app = app
             .on_placement(news_placement)

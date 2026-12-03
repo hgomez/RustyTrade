@@ -559,7 +559,10 @@ pub fn app_for(symbol: &str, persist_state: bool, restored: Option<Restored>) ->
         on_key: Some(chart_key),
         ..AppSpec::new(title, (960.0, 600.0), || unreachable!(), window_view)
     };
-    let mut app = theme::decorate(App::new(spec));
+    // Immediate keyboard dispatch: an at-rest window draws no frames, so batched
+    // input would wait for the next poll wake (Esc, Ctrl+Q…).
+    let mut app =
+        theme::decorate(App::new(spec)).keyboard_dispatch(rune::KeyboardDispatch::Immediate);
     if persist_state {
         app = app
             .on_placement(chart_placement)
