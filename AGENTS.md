@@ -10,6 +10,14 @@ before making changes, and keep it accurate.
   Internationalisation is deferred (see `docs/DECISIONS.md` D-007); do not introduce
   non-English strings.
 
+## No implementation without the user's GO
+
+- Before implementing anything (code, docs, configuration), present what you intend
+  to do and **wait for the user's explicit GO**. Ask again whenever the request is
+  ambiguous or a design choice needs settling. Only the user's explicit approval
+  (“go”, “yes”, or an equivalent) unlocks implementation; this rule covers every
+  change, including documentation and commit/push/PR steps (see also Git below).
+
 ## Documentation upkeep (mandatory)
 
 Update the docs with **every** behaviour-changing commit:
