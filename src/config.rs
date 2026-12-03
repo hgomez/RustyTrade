@@ -38,21 +38,6 @@ pub enum Backend {
     X11,
 }
 
-/// How a Market Watch panel arranges its panes (charts, news) inside the pane
-/// area. One setting per panel window; the config file sets the default for new
-/// panels, and the app menu switches a panel at runtime.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Layout {
-    /// A tab strip over one visible pane (one pane at a time).
-    #[default]
-    Tabs,
-    /// Every pane visible at once in an even split tree.
-    Tiled,
-    /// Two columns of tab strips (two panes visible at once).
-    Split,
-}
-
 /// How a chart's close-price line is drawn: a smoothed spline (default) or the
 /// straight-segment polyline through the closes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
@@ -81,9 +66,6 @@ pub struct Config {
     /// Window appearance: palette and page translucency (default: auto).
     #[serde(default)]
     pub theme: ThemeConfig,
-    /// How Market Watch panels arrange their panes (default: tabs).
-    #[serde(default)]
-    pub layout: Layout,
 }
 
 /// The config file's `theme:` block: which appearance the windows use and, for
@@ -182,11 +164,6 @@ const DEFAULT_TEMPLATE: &str = "\
 \n\
 # How a chart's close-price line is drawn: smooth (a spline through the\n\
 # closes, the default) or straight (segments between the closes).\n\
-# How Market Watch panels arrange their panes: tabs (one pane at a\n\
-# time), tiled (all panes in a split tree) or split (two columns of\n\
-# tab strips).\n\
-#layout: tabs\n\
-\n\
 #chart_line: smooth\n\
 \n\
 # Window appearance: auto (follow the system's light/dark preference, the\n\
@@ -312,20 +289,6 @@ mod tests {
             ChartLine::Smooth,
             "unknown: default"
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_pane_layout_is_configured_in_the_file() {
-        let dir = temp_dir("layout");
-        let path = dir.join("config.yaml");
-        assert_eq!(load_at(&path).layout, Layout::Tabs, "missing file: tabs");
-        write(&path, "layout: split\n");
-        assert_eq!(load_at(&path).layout, Layout::Split);
-        write(&path, "layout: tiled\n");
-        assert_eq!(load_at(&path).layout, Layout::Tiled);
-        write(&path, "layout: grid\n");
-        assert_eq!(load_at(&path).layout, Layout::Tabs, "unknown: default");
         let _ = fs::remove_dir_all(&dir);
     }
 

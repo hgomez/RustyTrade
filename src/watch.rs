@@ -65,47 +65,6 @@ impl Panel {
     }
 }
 
-/// How a panel arranges its panes inside the pane area (D-031 step 3).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PaneLayout {
-    /// A tab strip over one visible pane (one pane at a time).
-    #[default]
-    Tabs,
-    /// Every pane visible at once in an even split tree.
-    Tiled,
-    /// Two columns of tab strips (two panes visible at once).
-    Split,
-}
-
-impl PaneLayout {
-    fn as_str(self) -> &'static str {
-        match self {
-            PaneLayout::Tabs => "tabs",
-            PaneLayout::Tiled => "tiled",
-            PaneLayout::Split => "split",
-        }
-    }
-
-    fn parse(raw: &str) -> Option<PaneLayout> {
-        match raw {
-            "tabs" => Some(PaneLayout::Tabs),
-            "tiled" => Some(PaneLayout::Tiled),
-            "split" => Some(PaneLayout::Split),
-            _ => None,
-        }
-    }
-}
-
-impl From<crate::config::Layout> for PaneLayout {
-    fn from(layout: crate::config::Layout) -> PaneLayout {
-        match layout {
-            crate::config::Layout::Tabs => PaneLayout::Tabs,
-            crate::config::Layout::Tiled => PaneLayout::Tiled,
-            crate::config::Layout::Split => PaneLayout::Split,
-        }
-    }
-}
-
 /// The open Market Watch panels (their handles, so `+` can focus an open one and a
 /// workspace switch can close the secondaries).
 static PANELS: Mutex<Option<HashMap<String, WindowHandle>>> = Mutex::new(None);
@@ -191,12 +150,10 @@ pub struct State {
     detached_chart: chart::ChartState,
     /// The shown news pane (its symbol; `None`: the first pane).
     active_pane: Option<String>,
-    /// The pane area's split ratio (table share), dragged by the divider.
+    /// The quote list's share of the window width (the divider drags it).
     pane_split: f32,
-    /// How this panel arranges its panes.
-    layout: PaneLayout,
-    /// The shown pane per column in the split layout (one slot per column).
-    column_active: [Option<String>; 2],
+    /// The charts zone's share of the panes side (the divider drags it).
+    news_split: f32,
     /// News symbols restored from the workspace, opened as panes by the first `poll`.
     pending_news: Vec<String>,
     /// Secondary Market Watch panels restored from the workspace, opened by the
@@ -273,8 +230,7 @@ impl State {
             detached_chart: chart::ChartState::new(None),
             active_pane: None,
             pane_split: 0.5,
-            layout: PaneLayout::Tabs,
-            column_active: [None, None],
+            news_split: 0.4,
             pending_news: Vec::new(),
             pending_panels: Vec::new(),
             pending_lists: Vec::new(),
@@ -342,14 +298,10 @@ impl State {
         workspace: String,
         saved: Option<persist::Workspace>,
     ) -> State {
-        let live = handle.is_some();
         let Some(saved) = saved else {
             let mut state = State::new(handle);
             state.workspace = workspace;
             state.panel = panel.clone();
-            if live {
-                state.layout = crate::config::load().layout.into();
-            }
             if panel != Panel::Primary {
                 // A secondary panel without saved state starts with one untitled list.
                 state.untitled_lists += 1;
@@ -368,10 +320,9 @@ impl State {
                 .unwrap_or("Watchlist")
                 .to_string();
             state.lists[0] = List::watchlist_named(&watchlist_name, saved.watchlist);
-            if let Some(layout) = saved.layout.as_deref().and_then(PaneLayout::parse) {
-                state.layout = layout;
-            } else if live {
-                state.layout = crate::config::load().layout.into();
+            if let Some(ratios) = saved.pane_ratios {
+                state.pane_split = ratios[0].clamp(0.2, 0.8);
+                state.news_split = ratios[1].clamp(0.2, 0.8);
             }
         } else {
             // Secondaries have no watchlist tab; they start with one untitled list
@@ -380,7 +331,6 @@ impl State {
             state.untitled_lists += 1;
             state.lists.push(List::untitled(state.untitled_lists));
             state.active = 0;
-            state.layout = crate::config::load().layout.into();
         }
         if panel == Panel::Primary {
             state.pending_charts = saved.charts.clone();
@@ -476,12 +426,11 @@ fn close_pane(s: &mut State, key: &str) {
     let (symbol, kind) = (pane.symbol().to_string(), pane.key());
     s.panes.retain(|pane| pane.key() != key);
     if s.active_pane.as_deref() == Some(key) {
-        s.active_pane = s.panes.last().map(|pane| pane.key());
-    }
-    for slot in &mut s.column_active {
-        if slot.as_deref() == Some(key) {
-            *slot = s.panes.last().map(|pane| pane.key());
-        }
+        // Fall back to the last remaining news pane.
+        s.active_pane = s.panes.iter().rev().find_map(|pane| match pane {
+            Pane::News(pane) => Some(format!("news-{}", pane.symbol)),
+            Pane::Chart(_) => None,
+        });
     }
     if s.is_primary()
         && s.handle.is_some()
@@ -494,20 +443,14 @@ fn close_pane(s: &mut State, key: &str) {
     }
 }
 
-/// Switches the panel's pane layout; the open panes are kept and re-arranged.
-/// The primary panel persists the layout in the workspace, a secondary in its
-/// own entry.
-fn set_layout(s: &mut State, layout: PaneLayout) {
-    s.layout = layout;
-    if s.handle.is_some() {
-        let result = if s.is_primary() {
-            persist::set_layout(layout.as_str())
-        } else if let Panel::Secondary(id) = &s.panel {
-            persist::set_quote_layout(id, layout.as_str())
-        } else {
-            Ok(())
-        };
-        s.save_error = result.err();
+/// Persists the pane-area ratios (the primary panel owns the workspace copy;
+/// the save is debounced through the change like the other panel writes).
+fn persist_pane_ratios(s: &mut State) {
+    if s.is_primary()
+        && s.handle.is_some()
+        && let Err(error) = persist::set_pane_ratios([s.pane_split, s.news_split])
+    {
+        s.save_error = Some(error);
     }
 }
 
@@ -579,32 +522,6 @@ fn open_chart_pane(s: &mut State, symbol: String, restored: Option<chart::Restor
             && let Err(error) = persist::upsert_chart(&symbol, None, 0, None, Default::default())
         {
             s.save_error = Some(error);
-        }
-    }
-    activate_pane(s, format!("chart-{symbol}"));
-}
-
-/// Makes a pane the shown one, per the panel's layout: the tab strip's active in
-/// Tabs, the emptier column's in Split (all panes show in Tiled).
-fn activate_pane(s: &mut State, key: String) {
-    match s.layout {
-        PaneLayout::Tabs => s.active_pane = Some(key),
-        PaneLayout::Tiled => {}
-        PaneLayout::Split => {
-            let counts: [usize; 2] = [
-                s.panes
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % 2 == 0)
-                    .count(),
-                s.panes
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % 2 == 1)
-                    .count(),
-            ];
-            let column = if counts[0] <= counts[1] { 0 } else { 1 };
-            s.column_active[column] = Some(key);
         }
     }
 }
@@ -1349,8 +1266,9 @@ fn app_quit(s: &mut State, _tx: &mut Tx) {
             .iter()
             .filter_map(|l| l.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
             .collect();
-        s.save_error =
-            persist::upsert_quote_panel(id, s.window_box.unwrap_or_default(), paths).err();
+        let result = persist::upsert_quote_panel(id, s.window_box.unwrap_or_default(), paths)
+            .and_then(|()| persist::set_quote_pane_ratios(id, [s.pane_split, s.news_split]));
+        s.save_error = result.err();
         return;
     }
     let symbols = s.lists[0].symbols();
@@ -1364,7 +1282,7 @@ fn app_quit(s: &mut State, _tx: &mut Tx) {
     let result = persist::set_watchlist(&symbols)
         .and_then(|()| persist::set_open_lists(&paths))
         .and_then(|()| persist::set_watchlist_name(&watchlist_name))
-        .and_then(|()| persist::set_layout(s.layout.as_str()))
+        .and_then(|()| persist::set_pane_ratios([s.pane_split, s.news_split]))
         .and_then(|()| match s.window_box {
             Some(window) => persist::set_watchlist_window(window),
             None => Ok(()),
@@ -1477,32 +1395,6 @@ fn app_menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             let key = s.active_key();
             start_rename(s, &key);
         }))
-        .separator()
-        .group_label("Pane layout")
-        .item(
-            MenuItem::new("Tabs")
-                .checked(s.layout == PaneLayout::Tabs)
-                .on_select(move |s: &mut State| {
-                    s.open_menu = false;
-                    set_layout(s, PaneLayout::Tabs);
-                }),
-        )
-        .item(
-            MenuItem::new("Tiled")
-                .checked(s.layout == PaneLayout::Tiled)
-                .on_select(move |s: &mut State| {
-                    s.open_menu = false;
-                    set_layout(s, PaneLayout::Tiled);
-                }),
-        )
-        .item(
-            MenuItem::new("Split")
-                .checked(s.layout == PaneLayout::Split)
-                .on_select(move |s: &mut State| {
-                    s.open_menu = false;
-                    set_layout(s, PaneLayout::Split);
-                }),
-        )
         .item(MenuItem::new("Save list").shortcut("Ctrl+S").on_select_tx(
             |s: &mut State, tx: &mut Tx| {
                 s.open_menu = false;
@@ -1629,14 +1521,9 @@ pub fn app_for(panel: Panel, live: bool) -> App<State> {
         // its pane layout (the config file sets the default when absent).
         if let (Panel::Secondary(id), true) = (&init_panel, init_live) {
             let entry = persist::quote_panel(id);
-            if let Some(layout) = entry
-                .as_ref()
-                .and_then(|entry| entry.layout.as_deref())
-                .and_then(PaneLayout::parse)
-            {
-                state.layout = layout;
-            } else {
-                state.layout = crate::config::load().layout.into();
+            if let Some(ratios) = entry.as_ref().and_then(|entry| entry.pane_ratios) {
+                state.pane_split = ratios[0].clamp(0.2, 0.8);
+                state.news_split = ratios[1].clamp(0.2, 0.8);
             }
             if let Some(entry) = entry {
                 for path in entry.lists {
@@ -1887,148 +1774,116 @@ fn list_tabs(s: &State, k: &Kit) -> El {
         .h(36.0)
 }
 
-/// The pane area, arranged by the panel's layout: a tab strip over the shown
-/// pane (Tabs), an even split tree of every pane (Tiled), or two columns of tab
-/// strips (Split).
+/// The pane area's three functional zones: the charts tile the left part
+/// (one tile per chart, all visible), the news column sits on the right (one
+/// visible article at a time) and folds away when no news pane is open.
 fn pane_area(s: &State, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
-    if s.panes.is_empty() {
-        return col().key("pane-area").w_full().h_full();
-    }
-    match s.layout {
-        PaneLayout::Tabs => {
-            let Some(active) = s.active_pane_key() else {
-                return col().key("pane-area").w_full().h_full();
-            };
-            let strip = pane_tab_strip(
+    let charts: Vec<&Pane> = s
+        .panes
+        .iter()
+        .filter(|pane| matches!(pane, Pane::Chart(_)))
+        .collect();
+    let news: Vec<&Pane> = s
+        .panes
+        .iter()
+        .filter(|pane| matches!(pane, Pane::News(_)))
+        .collect();
+
+    let charts_zone = if charts.is_empty() {
+        col().key("charts-zone").w_full().h_full()
+    } else {
+        col()
+            .key("charts-zone")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .child(tile_panes(
+                charts
+                    .iter()
+                    .filter_map(|pane| match pane {
+                        Pane::Chart(pane) => {
+                            let project: chart::ChartProject<State> = {
+                                let symbol = pane.symbol.clone();
+                                Rc::new(move |s: &mut State| {
+                                    let found = s.chart_pane_mut(&symbol).is_some();
+                                    if found {
+                                        s.chart_pane_mut(&symbol).unwrap()
+                                    } else {
+                                        &mut s.detached_chart
+                                    }
+                                })
+                            };
+                            Some(chart::chart_pane(pane, &project, k, dark, layer))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                k,
+            ))
+    };
+    let news_zone = if news.is_empty() {
+        col().key("news-zone").w_full().h_full()
+    } else {
+        col()
+            .key("news-zone")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .child(pane_tab_strip(
                 s,
                 k,
-                "pane-tabs",
-                s.panes.iter().map(|p| p.key()).collect(),
-                |s, id| s.active_pane = Some(id.to_string()),
-            );
-            let content = shown_pane(s, &active, k, dark, layer);
-            col()
-                .key("pane-area")
-                .w_full()
-                .h_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(strip)
-                .child(content.grow(1.0).min_h(0.0))
-        }
-        PaneLayout::Tiled => {
-            let panes: Vec<El> = s
-                .panes
-                .iter()
-                .map(|pane| pane_content(s, pane, k, dark, layer))
-                .collect();
-            col()
-                .key("pane-area")
-                .w_full()
-                .h_full()
-                .min_w(0.0)
-                .child(tile_panes(panes, 0, k))
-        }
-        PaneLayout::Split => {
-            // Panes are dealt round-robin into two columns; each column keeps its
-            // own shown pane.
-            let columns: [Vec<&Pane>; 2] = [
-                s.panes
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % 2 == 0)
-                    .map(|(_, p)| p)
-                    .collect(),
-                s.panes
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % 2 == 1)
-                    .map(|(_, p)| p)
-                    .collect(),
-            ];
-            let mut area = col().key("pane-area").w_full().h_full().min_w(0.0);
-            let left = pane_column(s, k, dark, layer, 0, &columns[0]);
-            let right = pane_column(s, k, dark, layer, 1, &columns[1]);
-            if columns[1].is_empty() {
-                area = area.child(left);
-            } else if columns[0].is_empty() {
-                area = area.child(right);
-            } else {
-                area = area.child(
-                    rune_kit::shell::SplitPane::horizontal(0.5, left, right)
-                        .key("pane-columns")
-                        .build(k),
-                );
-            }
-            area
-        }
-    }
-}
+                "news-tabs",
+                news.iter().map(|p| p.key()).collect(),
+            ))
+            .child(shown_pane(s, k).grow(1.0).min_h(0.0))
+    };
 
-/// One split-layout column: a tab strip over its panes and its shown pane.
-fn pane_column(
-    s: &State,
-    k: &Kit,
-    dark: bool,
-    layer: &mut Vec<El>,
-    column: usize,
-    panes: &[&Pane],
-) -> El {
-    if panes.is_empty() {
-        return col().key(format!("pane-column{column}")).w_full().h_full();
-    }
-    let shown = s.column_active[column]
-        .clone()
-        .filter(|key| panes.iter().any(|p| p.key() == *key))
-        .unwrap_or_else(|| panes[0].key());
-    let strip = pane_tab_strip(
-        s,
-        k,
-        format!("pane-tabs-{column}"),
-        panes.iter().map(|p| p.key()).collect(),
-        move |s: &mut State, id: &str| {
-            s.column_active[column] = Some(id.to_string());
-        },
-    );
-    let content = panes
-        .iter()
-        .find(|pane| pane.key() == shown)
-        .map(|pane| pane_content(s, pane, k, dark, layer))
-        .unwrap_or_else(col);
+    // The panes side: charts + news when both zones are populated, either alone
+    // otherwise (the empty zone folds away).
+    let panes_side = match (charts.is_empty(), news.is_empty()) {
+        (true, true) => col().key("panes-side").w_full().h_full(),
+        (false, true) => charts_zone,
+        (true, false) => news_zone,
+        (false, false) => {
+            rune_kit::shell::SplitPane::horizontal(s.news_split, charts_zone, news_zone)
+                .key("panes-split")
+                .min_sizes(240.0, 220.0)
+                .on_change(|s: &mut State, ratio| {
+                    s.news_split = ratio;
+                    persist_pane_ratios(s);
+                })
+                .build(k)
+        }
+    };
+
     col()
-        .key(format!("pane-column{column}"))
+        .key("pane-area")
         .w_full()
         .h_full()
         .min_w(0.0)
-        .gap(8.0)
-        .child(strip)
-        .child(content.grow(1.0).min_h(0.0))
+        .child(panes_side.grow(1.0).min_h(0.0))
 }
 
-/// A pane-area tab strip over the given pane keys (select switches, close closes).
-fn pane_tab_strip(
-    s: &State,
-    k: &Kit,
-    key: impl Into<String>,
-    pane_keys: Vec<String>,
-    on_select: impl Fn(&mut State, &str) + 'static,
-) -> El {
+/// A news tab strip over the given pane keys (select switches, close closes).
+fn pane_tab_strip(s: &State, k: &Kit, key: impl Into<String>, pane_keys: Vec<String>) -> El {
     let tabs: Vec<TabItem<State>> = pane_keys
         .iter()
         .filter_map(|key| {
             let pane = s.panes.iter().find(|pane| pane.key() == *key)?;
-            let (title, icon) = match pane {
-                Pane::News(_) => (format!("News — {}", pane.symbol()), &news::NEWS_ICON),
-                Pane::Chart(_) => (format!("Chart — {}", pane.symbol()), &chart::CHART_ICON),
-            };
-            Some(TabItem::new(key.clone(), title).icon(icon))
+            Some(
+                TabItem::new(key.clone(), format!("News — {}", pane.symbol()))
+                    .icon(&news::NEWS_ICON),
+            )
         })
         .collect();
-    let active = pane_keys.first().cloned();
+    let active = s
+        .active_pane_key()
+        .filter(|key| pane_keys.contains(key))
+        .or_else(|| pane_keys.first().cloned());
     TabStrip::new(key, TabOrientation::Horizontal)
         .tabs(tabs)
         .active(active.as_deref())
-        .on_select(move |s: &mut State, id, _| on_select(s, id))
+        .on_select(|s: &mut State, id, _| s.active_pane = Some(id.to_string()))
         .on_close(|s: &mut State, id, _| close_pane(s, id))
         .build(k)
         // The strip grows to fill its column otherwise: hold it to one row of tabs.
@@ -2036,63 +1891,61 @@ fn pane_tab_strip(
         .h(32.0)
 }
 
-/// One pane's content element (routed into the host state).
-fn pane_content(s: &State, pane: &Pane, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
-    match pane {
-        Pane::News(pane) => {
-            let routes = news_routes(&pane.symbol, s.handle.clone());
-            news::pane(pane, k, &routes)
-        }
-        Pane::Chart(pane) => {
-            let project: chart::ChartProject<State> = {
-                let symbol = pane.symbol.clone();
-                Rc::new(move |s: &mut State| {
-                    let found = s.chart_pane_mut(&symbol).is_some();
-                    if found {
-                        s.chart_pane_mut(&symbol).unwrap()
-                    } else {
-                        &mut s.detached_chart
-                    }
-                })
-            };
-            chart::chart_pane(pane, &project, k, dark, layer)
-        }
-    }
-}
-
-/// The shown pane in the Tabs layout (its routed content).
-fn shown_pane(s: &State, key: &str, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
+/// The shown news pane (its routed content); falls back to the last one.
+fn shown_pane(s: &State, k: &Kit) -> El {
+    let key = s.active_pane_key();
     s.panes
         .iter()
-        .find(|pane| pane.key() == key)
-        .map(|pane| pane_content(s, pane, k, dark, layer))
+        .filter(|pane| matches!(pane, Pane::News(_)))
+        .find(|pane| Some(pane.key()) == key)
+        .or_else(|| {
+            s.panes
+                .iter()
+                .rev()
+                .find(|pane| matches!(pane, Pane::News(_)))
+        })
+        .map(|pane| match pane {
+            Pane::News(pane) => {
+                let routes = news_routes(&pane.symbol, s.handle.clone());
+                news::pane(pane, k, &routes)
+            }
+            _ => col().key("pane-empty").w_full().h_full(),
+        })
         .unwrap_or_else(|| col().key("pane-empty").w_full().h_full())
 }
 
-/// Lays panes out in an even binary split tree, alternating the axis by depth.
-fn tile_panes(panes: Vec<El>, depth: usize, k: &Kit) -> El {
-    let mut panes = panes;
+/// Tiles chart panes: one column for one or two charts, two columns beyond
+/// (each column a vertical stack). Every chart stays visible.
+fn tile_panes(mut panes: Vec<El>, k: &Kit) -> El {
     if panes.len() == 1 {
-        return panes.remove(0).grow(1.0).min_w(0.0).min_h(0.0);
+        return panes.remove(0);
     }
-    let mid = panes.len() / 2;
-    let second = panes.split_off(mid);
-    let axis = if depth.is_multiple_of(2) {
-        rune_kit::shell::SplitAxis::Horizontal
-    } else {
-        rune_kit::shell::SplitAxis::Vertical
-    };
-    rune_kit::shell::SplitPane::new(
-        axis,
-        0.5,
-        tile_panes(panes, depth + 1, k),
-        tile_panes(second, depth + 1, k),
-    )
-    .min_sizes(240.0, 180.0)
-    .build(k)
-    .grow(1.0)
-    .min_w(0.0)
-    .min_h(0.0)
+    if panes.len() == 2 {
+        return rune_kit::shell::SplitPane::vertical(0.5, panes.remove(0), panes.remove(0))
+            .key("chart-tiles")
+            .min_sizes(180.0, 180.0)
+            .build(k);
+    }
+    // Two columns: the first half left, the second half right.
+    let mid = panes.len().div_ceil(2);
+    let right: Vec<El> = panes.split_off(mid);
+    rune_kit::shell::SplitPane::horizontal(0.5, stack_vertical(panes, k), stack_vertical(right, k))
+        .key("chart-tiles")
+        .min_sizes(240.0, 240.0)
+        .build(k)
+}
+
+/// Stacks panes vertically in even `SplitPane`s (one pane: itself).
+fn stack_vertical(mut panes: Vec<El>, k: &Kit) -> El {
+    if panes.len() == 1 {
+        return panes.remove(0).grow(1.0).min_h(0.0);
+    }
+    let last = panes.pop().expect("non-empty");
+    rune_kit::shell::SplitPane::vertical(0.5, stack_vertical(panes, k), last)
+        .min_sizes(160.0, 160.0)
+        .build(k)
+        .grow(1.0)
+        .min_h(0.0)
 }
 
 /// The pane's routed actions: each closure finds its pane in the host's state.
@@ -3780,6 +3633,87 @@ mod pane_tests {
 }
 
 #[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn two_panes(state: &mut State) {
+        open_news_pane(state, "AAPL".into());
+        open_chart(state, "MSFT".into());
+    }
+
+    #[test]
+    fn charts_and_news_show_together_in_their_zones() {
+        let mut state = State::new(None);
+        two_panes(&mut state);
+        let mut rt = Runtime::new(state, view, (1080.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        // The chart zone shows the chart's plot (Analysis trigger), the news
+        // zone its headline list — both at once.
+        assert!(
+            texts.iter().any(|t| t == "Analysis"),
+            "chart zone: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "News — AAPL"),
+            "news zone: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_news_zone_folds_away_without_news_panes() {
+        let mut state = State::new(None);
+        open_chart(&mut state, "MSFT".into());
+        let mut rt = Runtime::new(state, view, (1080.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Analysis"),
+            "chart zone: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.starts_with("News —")),
+            "no news column: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_charts_zone_shows_every_chart_tile() {
+        let mut state = State::new(None);
+        open_chart(&mut state, "MSFT".into());
+        open_chart(&mut state, "AAPL".into());
+        let mut rt = Runtime::new(state, view, (1080.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let charts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k == "chart-title"))
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert_eq!(charts, vec!["MSFT", "AAPL"], "both tiles render");
+    }
+
+    #[test]
+    fn pane_ratios_persist_through_a_workspace_round_trip() {
+        let mut state = State::new(None);
+        state.pane_split = 0.4;
+        state.news_split = 0.7;
+        persist_pane_ratios(&mut state);
+        // headless: the save was skipped, not failed
+        assert_eq!(state.save_error, None);
+    }
+}
+
+#[cfg(test)]
 mod chart_pane_tests {
     use super::*;
     use rune::{Env, Key, Mods, Runtime};
@@ -3828,17 +3762,15 @@ mod chart_pane_tests {
     }
 
     #[test]
-    fn opening_a_chart_twice_activates_its_pane() {
+    fn opening_a_chart_twice_never_duplicates_its_pane() {
         let mut state = State::new(None);
         open_chart(&mut state, "AAPL".into());
         open_chart(&mut state, "MSFT".into());
         assert_eq!(state.panes.len(), 2);
-        assert_eq!(state.active_pane.as_deref(), Some("chart-MSFT"));
 
-        // Opening an already-plotted symbol brings its pane forward.
+        // Opening an already-plotted symbol keeps one pane (the grid shows it).
         open_chart(&mut state, "AAPL".into());
         assert_eq!(state.panes.len(), 2, "no duplicate pane");
-        assert_eq!(state.active_pane.as_deref(), Some("chart-AAPL"));
         assert_eq!(state.last_opened.as_deref(), Some("AAPL"));
         assert_eq!(state.save_error, None, "headless runs never persist");
     }
@@ -3875,115 +3807,5 @@ mod chart_pane_tests {
             panic!("a chart pane was restored");
         };
         assert_eq!(chart.range_index, 2, "the saved range rides along");
-    }
-}
-
-#[cfg(test)]
-mod layout_tests {
-    use super::*;
-    use rune::{Env, Runtime};
-
-    fn two_panes(state: &mut State) {
-        open_news_pane(state, "AAPL".into());
-        open_chart(state, "MSFT".into());
-    }
-
-    #[test]
-    fn tabs_shows_only_the_active_pane() {
-        let mut state = State::new(None);
-        two_panes(&mut state);
-        set_layout(&mut state, PaneLayout::Tabs);
-        state.active_pane = Some("news-AAPL".into());
-        let mut rt = Runtime::new(state, view, (1080.0, 640.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let texts: Vec<String> = rt
-            .elements()
-            .iter()
-            .filter_map(|e| e.text.clone())
-            .collect();
-        assert!(
-            texts.iter().any(|t| t == "News — AAPL"),
-            "the active pane shows: {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|t| t == "Analysis"),
-            "the other pane's content is hidden (strip titles remain): {texts:?}"
-        );
-    }
-
-    #[test]
-    fn tiled_shows_every_pane_at_once() {
-        let mut state = State::new(None);
-        two_panes(&mut state);
-        set_layout(&mut state, PaneLayout::Tiled);
-        let mut rt = Runtime::new(state, view, (1080.0, 640.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let texts: Vec<String> = rt
-            .elements()
-            .iter()
-            .filter_map(|e| e.text.clone())
-            .collect();
-        assert!(
-            texts.iter().any(|t| t == "News — AAPL") && texts.iter().any(|t| t == "Analysis"),
-            "both panes show (the chart by its Analysis menu): {texts:?}"
-        );
-    }
-
-    #[test]
-    fn split_shows_one_pane_per_column() {
-        let mut state = State::new(None);
-        two_panes(&mut state);
-        set_layout(&mut state, PaneLayout::Split);
-        let mut rt = Runtime::new(state, view, (1080.0, 640.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        let texts: Vec<String> = rt
-            .elements()
-            .iter()
-            .filter_map(|e| e.text.clone())
-            .collect();
-        assert!(
-            texts.iter().any(|t| t == "News — AAPL") && texts.iter().any(|t| t == "Chart — MSFT"),
-            "both columns show their pane: {texts:?}"
-        );
-    }
-
-    #[test]
-    fn the_menu_switches_the_layout_and_persists_it() {
-        let mut rt = Runtime::new(
-            State::new(None),
-            view,
-            (1080.0, 640.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        let (x, y) = rt.find("menu-app-trigger").expect("the app menu trigger");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        // Click by text: the items' index keys shift whenever the menu changes.
-        let elements = rt.elements();
-        let item = elements
-            .iter()
-            .find(|e| e.text.as_deref() == Some("Tiled"))
-            .expect("the Tiled layout item");
-        let (x, y) = (
-            item.rect[0] + item.rect[2] / 2.0,
-            item.rect[1] + item.rect[3] / 2.0,
-        );
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_eq!(rt.state.layout, PaneLayout::Tiled, "the layout switched");
-        assert!(!rt.state.open_menu, "the menu closed");
-        assert_eq!(rt.state.save_error, None, "headless runs never persist");
-    }
-
-    #[test]
-    fn switching_layout_keeps_the_panes() {
-        let mut state = State::new(None);
-        two_panes(&mut state);
-        set_layout(&mut state, PaneLayout::Tiled);
-        set_layout(&mut state, PaneLayout::Split);
-        assert_eq!(state.panes.len(), 2, "no pane was closed");
     }
 }

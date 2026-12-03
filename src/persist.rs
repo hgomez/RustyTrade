@@ -138,9 +138,9 @@ pub struct SavedQuote {
     /// The panel's open lists (descriptor paths, in tab order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lists: Vec<String>,
-    /// The panel's pane layout (`tabs`/`tiled`/`split`; absent: the config's).
+    /// The panel's pane-area ratios (absent: defaults; secondaries only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layout: Option<String>,
+    pub pane_ratios: Option<[f32; 2]>,
 }
 
 /// One workspace: the panels and context a named layout remembers. The fields are
@@ -168,9 +168,10 @@ pub struct Workspace {
     /// The built-in watchlist's display name (absent: "Watchlist").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchlist_name: Option<String>,
-    /// The primary panel's pane layout (`tabs`/`tiled`/`split`; absent: config).
+    /// The primary panel's pane-area ratios: the quote list's share of the window
+    /// width, then the charts zone's share of the panes side (absent: defaults).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layout: Option<String>,
+    pub pane_ratios: Option<[f32; 2]>,
 }
 
 /// The name of the workspace pre-existing state files migrate into.
@@ -219,7 +220,7 @@ impl Workspace {
             news: Vec::new(),
             quotes: Vec::new(),
             watchlist_name: None,
-            layout: None,
+            pane_ratios: None,
         }
     }
 }
@@ -466,24 +467,24 @@ pub fn set_open_lists(paths: &[String]) -> Result<(), String> {
     set_open_lists_at(&path(), paths)
 }
 
-/// Saves the primary panel's pane layout.
-pub fn set_layout(layout: &str) -> Result<(), String> {
-    set_layout_at(&path(), layout)
-}
-
-/// The load-modify-write body of [`set_layout`], split out for unit tests.
-fn set_layout_at(path: &Path, layout: &str) -> Result<(), String> {
-    modify_on(path, |workspace| {
-        workspace.layout = Some(layout.to_string());
+/// Saves a secondary panel's pane-area ratios.
+pub fn set_quote_pane_ratios(id: &str, ratios: [f32; 2]) -> Result<(), String> {
+    modify_on(&path(), |workspace| {
+        if let Some(panel) = workspace.quotes.iter_mut().find(|panel| panel.id == id) {
+            panel.pane_ratios = Some(ratios);
+        }
     })
 }
 
-/// Saves a secondary panel's pane layout.
-pub fn set_quote_layout(id: &str, layout: &str) -> Result<(), String> {
-    modify_on(&path(), |workspace| {
-        if let Some(panel) = workspace.quotes.iter_mut().find(|panel| panel.id == id) {
-            panel.layout = Some(layout.to_string());
-        }
+/// Saves the primary panel's pane-area ratios.
+pub fn set_pane_ratios(ratios: [f32; 2]) -> Result<(), String> {
+    set_pane_ratios_at(&path(), ratios)
+}
+
+/// The load-modify-write body of [`set_pane_ratios`], split out for unit tests.
+fn set_pane_ratios_at(path: &Path, ratios: [f32; 2]) -> Result<(), String> {
+    modify_on(path, |workspace| {
+        workspace.pane_ratios = Some(ratios);
     })
 }
 
@@ -523,7 +524,7 @@ pub fn upsert_quote_panel(id: &str, window: WindowBox, lists: Vec<String>) -> Re
                 id: id.to_string(),
                 window,
                 lists,
-                layout: None,
+                pane_ratios: None,
             }),
         }
     })
@@ -619,7 +620,7 @@ mod tests {
                     watchlist: vec!["AAPL".into(), "^FCHI".into()],
                     watchlist_window: Some(box_at(10, 20)),
                     watchlist_name: Some("Long-term".into()),
-                    layout: Some("split".into()),
+                    pane_ratios: Some([0.4, 0.7]),
                     charts: vec![SavedChart {
                         symbol: "MSFT".into(),
                         window: box_at(30, 40),
@@ -641,7 +642,7 @@ mod tests {
                         id: "watch-2".into(),
                         window: box_at(90, 100),
                         lists: vec!["/tmp/extra.yaml".into()],
-                        layout: Some("tabs".into()),
+                        pane_ratios: Some([0.5, 0.5]),
                     }],
                 },
             )]),

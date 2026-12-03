@@ -972,14 +972,16 @@ panes' sub-states):
    state type, with a detached fallback state absorbing events for panes
    closed mid-interaction. The chart window registry is gone; the standalone
    `--chart` window keeps its own identity-project view.
-3. **Layout modes per window** (done): `tabs` (A), `tiled` (B, an even
-   `SplitPane` tree alternating the axis by depth) and `split` (C, panes dealt
-   round-robin into two columns of tab strips). A per-panel setting: the config
-   file's `layout:` key sets the default for new panels; the app menu
-   (Pane layout: Tabs/Tiled/Split) switches a panel at runtime; the primary
-   persists it in `Workspace.layout`, a secondary in its `quotes[]` entry.
-   Switching mode re-arranges the open panes without closing them; split
-   columns keep their own shown pane.
+3. **Functional zones** (done, replacing the three per-window layout modes
+   planned here): the pane area splits between **chart tiles** (one tile per
+   chart, all visible — one column up to two charts, two columns beyond, each
+   column a vertical `SplitPane` stack) and a **news column** (tab strip over
+   one visible article, folding away when no news pane is open). The dividers
+   are draggable; the two ratios (`list` share, `charts` share of the panes
+   side) persist in the workspace (`pane_ratios`, primaries) and in each
+   secondary's `quotes[]` entry. The Tabs/Tiled/Split modes and the
+   `config.yaml` `layout:` key sketched here were dropped — the zoned layout
+   covers their use cases better.
 
 **Consequences.** One window per workspace again; the close-and-wait machinery
 of workspace switches shrinks to charts-while-they-are-windows and secondary
