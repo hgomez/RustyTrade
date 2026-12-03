@@ -143,8 +143,11 @@ pub struct State {
     panel: Panel,
     /// Chart windows restored from the state file, opened by the first `poll`.
     pending_charts: Vec<persist::SavedChart>,
-    /// News panes embedded in this panel's pane area (one per symbol).
-    panes: Vec<news::NewsState>,
+    /// Panes embedded in this panel's pane area (one per symbol: news, charts).
+    panes: Vec<Pane>,
+    /// A chart state receiving events for panes closed mid-interaction (the
+    /// chart pane's routed handlers must always find a state to act on).
+    detached_chart: chart::ChartState,
     /// The shown news pane (its symbol; `None`: the first pane).
     active_pane: Option<String>,
     /// The pane area's split ratio (table share), dragged by the divider.
@@ -222,6 +225,7 @@ impl State {
             panel: Panel::Primary,
             pending_charts: Vec::new(),
             panes: Vec::new(),
+            detached_chart: chart::ChartState::new(None),
             active_pane: None,
             pane_split: 0.5,
             pending_news: Vec::new(),
@@ -340,17 +344,51 @@ impl State {
     }
 }
 
+/// One pane of the pane area: a news pane or a chart pane, keyed by symbol.
+/// Boxed: the chart state is much larger than the news one.
+pub enum Pane {
+    News(Box<news::NewsState>),
+    Chart(Box<chart::ChartState>),
+}
+
+impl Pane {
+    fn symbol(&self) -> &str {
+        match self {
+            Pane::News(pane) => &pane.symbol,
+            Pane::Chart(pane) => &pane.symbol,
+        }
+    }
+
+    fn key(&self) -> String {
+        match self {
+            Pane::News(_) => format!("news-{}", self.symbol()),
+            Pane::Chart(_) => format!("chart-{}", self.symbol()),
+        }
+    }
+}
+
 impl State {
     /// The news pane for `symbol`, if open in this panel.
     fn news_pane_mut(&mut self, symbol: &str) -> Option<&mut news::NewsState> {
-        self.panes.iter_mut().find(|pane| pane.symbol == symbol)
+        self.panes.iter_mut().find_map(|pane| match pane {
+            Pane::News(pane) if pane.symbol == symbol => Some(&mut **pane),
+            _ => None,
+        })
     }
 
-    /// The symbol of the shown news pane.
+    /// The chart pane for `symbol`, if open in this panel.
+    fn chart_pane_mut(&mut self, symbol: &str) -> Option<&mut chart::ChartState> {
+        self.panes.iter_mut().find_map(|pane| match pane {
+            Pane::Chart(pane) if pane.symbol == symbol => Some(&mut **pane),
+            _ => None,
+        })
+    }
+
+    /// The key of the shown pane (`None` when there are none).
     fn active_pane_key(&self) -> Option<String> {
         match &self.active_pane {
-            Some(symbol) if self.panes.iter().any(|p| p.symbol == *symbol) => Some(symbol.clone()),
-            _ => self.panes.last().map(|p| p.symbol.clone()),
+            Some(key) if self.panes.iter().any(|p| p.key() == *key) => Some(key.clone()),
+            _ => self.panes.last().map(|p| p.key()),
         }
     }
 }
@@ -358,10 +396,10 @@ impl State {
 /// Opens (or activates) the news pane for `symbol` in this panel. The primary
 /// panel persists its pane set in the workspace; secondaries are session-only.
 pub fn open_news_pane(s: &mut State, symbol: String) {
-    if !s.panes.iter().any(|p| p.symbol == symbol) {
+    if !s.panes.iter().any(|p| p.symbol() == symbol) {
         let mut pane = news::NewsState::new(symbol.clone());
         pane.refresh(&WatchHost(s.handle.clone()));
-        s.panes.push(pane);
+        s.panes.push(Pane::News(Box::new(pane)));
         if s.is_primary()
             && s.handle.is_some()
             && let Err(error) = persist::upsert_news(&symbol, persist::WindowBox::default())
@@ -369,14 +407,15 @@ pub fn open_news_pane(s: &mut State, symbol: String) {
             s.save_error = Some(error);
         }
     }
-    s.active_pane = Some(symbol);
+    s.active_pane = Some(format!("news-{symbol}"));
 }
 
 /// Closes the news pane for `symbol` (the shown one falls back to the last pane).
 pub fn close_news_pane(s: &mut State, symbol: &str) {
-    s.panes.retain(|pane| pane.symbol != symbol);
-    if s.active_pane.as_deref() == Some(symbol) {
-        s.active_pane = s.panes.last().map(|pane| pane.symbol.clone());
+    let key = format!("news-{symbol}");
+    s.panes.retain(|pane| pane.symbol() != symbol);
+    if s.active_pane.as_deref() == Some(key.as_str()) {
+        s.active_pane = s.panes.last().map(|pane| pane.key());
     }
     if s.is_primary()
         && s.handle.is_some()
@@ -405,6 +444,25 @@ impl news::NewsHost for WatchHost {
     }
 }
 
+/// The host seam that lands a chart pane's candle fetches into this window's state.
+#[derive(Clone)]
+struct WatchChartHost(Option<AppHandle<State>>);
+
+impl chart::ChartHost for WatchChartHost {
+    fn land(&self, symbol: &str, apply: Box<dyn FnOnce(&mut chart::ChartState) + Send>) {
+        let Some(handle) = &self.0 else {
+            return; // headless: landings are dropped (tests apply their own candles)
+        };
+        let symbol = symbol.to_string();
+        handle.update(move |s: &mut State, tx: &mut Tx| {
+            if let Some(pane) = s.chart_pane_mut(&symbol) {
+                apply(pane);
+            }
+            tx.instant();
+        });
+    }
+}
+
 pub(crate) fn valid_symbol(symbol: &str) -> bool {
     !symbol.is_empty()
         && symbol.len() <= 16
@@ -413,26 +471,42 @@ pub(crate) fn valid_symbol(symbol: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '^' | '-' | '.' | '=' | ':' | '_'))
 }
 
-/// Opens a chart window for a symbol. One window per symbol across every panel:
-/// clicking a symbol whose window is already open brings it forward.
+/// Opens (or activates) the chart pane for a symbol. The primary panel persists
+/// its pane set in the workspace; secondaries are session-only until the layout
+/// step. Headless runs record the `last_opened` seam only.
 pub fn open_chart(s: &mut State, symbol: String) {
-    s.last_opened = Some(symbol.clone());
-    chart::open_window(symbol, s.handle.is_some(), None, None);
+    open_chart_pane(s, symbol, None);
 }
 
-/// Opens a restored chart (geometry, range and overlays from the state file)
-/// without taking the focus from the panel.
-fn open_restored_chart(s: &mut State, chart: persist::SavedChart) {
-    chart::open_window_inactive(
-        chart.symbol,
-        s.handle.is_some(),
-        Some(chart.window),
-        Some(chart::Restored {
-            range_index: chart.range_index.unwrap_or(0),
-            custom: chart.custom,
-            analysis: chart.analysis,
-        }),
-    );
+/// The chart-pane opener with restored picker state (from the workspace).
+fn open_chart_pane(s: &mut State, symbol: String, restored: Option<chart::Restored>) {
+    s.last_opened = Some(symbol.clone());
+    if s.chart_pane_mut(&symbol).is_none() {
+        let mut pane = chart::ChartState::new(None);
+        pane.symbol = symbol.clone();
+        pane.host = Some(std::sync::Arc::new(WatchChartHost(s.handle.clone())));
+        restore_view_pane(&mut pane, restored);
+        pane.refresh();
+        s.panes.push(Pane::Chart(Box::new(pane)));
+        if s.is_primary()
+            && s.handle.is_some()
+            && let Err(error) = persist::upsert_chart(&symbol, None, 0, None, Default::default())
+        {
+            s.save_error = Some(error);
+        }
+    }
+    s.active_pane = Some(format!("chart-{symbol}"));
+}
+
+/// Applies restored picker state to a fresh chart pane (same defaults as the
+/// standalone window: 1D, no overlays).
+fn restore_view_pane(pane: &mut chart::ChartState, restored: Option<chart::Restored>) {
+    let config = crate::config::load();
+    pane.y_axis = config.chart_y_axis;
+    pane.chart_line = config.chart_line;
+    if let Some(restored) = restored {
+        chart::restore_view(pane, Some(restored));
+    }
 }
 
 /// The *New chart…* dialog's action: validate the symbol and open its chart window
@@ -449,7 +523,7 @@ fn add_chart_from_dialog(s: &mut State) {
         s.new_chart_input = TextEdit::new("");
         s.new_chart_error = None;
         s.last_opened = Some(symbol.clone());
-        chart::open_window(symbol, false, None, None);
+        open_chart_pane(s, symbol, None);
         return;
     }
     // Check the symbol first: a bogus code must not open an error window.
@@ -466,7 +540,7 @@ fn add_chart_from_dialog(s: &mut State) {
                     s.new_chart_input = TextEdit::new("");
                     s.new_chart_error = None;
                     s.last_opened = Some(symbol.clone());
-                    chart::open_window(symbol, s.handle.is_some(), None, None);
+                    open_chart_pane(s, symbol, None);
                 }
                 Err(error) => s.new_chart_error = Some(error),
             }
@@ -747,7 +821,7 @@ fn begin_workspace_switch(
     if s.switching.is_some() || name == s.workspace {
         return;
     }
-    let closing = chart::close_all() + close_secondaries();
+    let closing = close_secondaries();
     s.switching = Some(WorkspaceSwitch {
         old_name: s.workspace.clone(),
         snapshot,
@@ -958,9 +1032,7 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
     if let Some(switch) = &mut s.switching {
         // `closing` counts the windows we sent away; the registries drain as their
         // close hooks run, so the counts meet at zero when everything has closed.
-        switch.closing = switch
-            .closing
-            .saturating_sub(chart::open_count() + secondary_count());
+        switch.closing = switch.closing.saturating_sub(secondary_count());
         if switch.closing == 0 {
             finish_workspace_switch(s);
             changed = true;
@@ -974,11 +1046,19 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    // Chart windows restored from the state file open once, after launch.
+    // Chart panes restored from the workspace open once, after launch.
     if !s.pending_charts.is_empty() {
         let pending = std::mem::take(&mut s.pending_charts);
         for chart in pending {
-            open_restored_chart(s, chart);
+            open_chart_pane(
+                s,
+                chart.symbol,
+                Some(chart::Restored {
+                    range_index: chart.range_index.unwrap_or(0),
+                    custom: chart.custom,
+                    analysis: chart.analysis,
+                }),
+            );
         }
         changed = true;
     }
@@ -994,10 +1074,10 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
     if !s.pending_news.is_empty() {
         let pending = std::mem::take(&mut s.pending_news);
         for symbol in pending {
-            if !s.panes.iter().any(|pane| pane.symbol == symbol) {
+            if !s.panes.iter().any(|p| p.symbol() == symbol) {
                 let mut pane = news::NewsState::new(symbol.clone());
                 pane.refresh(&WatchHost(s.handle.clone()));
-                s.panes.push(pane);
+                s.panes.push(Pane::News(Box::new(pane)));
             }
         }
         changed = true;
@@ -1011,7 +1091,9 @@ fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
     }
     // Refresh the news panes whose headline list is due.
     for pane in &mut s.panes {
-        if pane.refresh_due() {
+        if let Pane::News(pane) = pane
+            && pane.refresh_due()
+        {
             pane.refresh(&WatchHost(s.handle.clone()));
             changed = true;
         }
@@ -1501,8 +1583,7 @@ fn request_chart(s: &mut State) {
         return;
     };
     if list.contains(&symbol) {
-        s.last_opened = Some(symbol.clone());
-        chart::open_window_inactive(symbol, s.handle.is_some(), None, None);
+        open_chart_pane(s, symbol, None);
     }
 }
 
@@ -1658,7 +1739,7 @@ fn list_tabs(s: &State, k: &Kit) -> El {
 }
 
 /// The pane area: one tab per news pane and the shown pane's content.
-fn pane_area(s: &State, k: &Kit) -> El {
+fn pane_area(s: &State, k: &Kit, dark: bool, layer: &mut Vec<El>) -> El {
     let Some(active) = s.active_pane_key() else {
         return col().key("pane-area").w_full().h_full();
     };
@@ -1666,8 +1747,11 @@ fn pane_area(s: &State, k: &Kit) -> El {
         .panes
         .iter()
         .map(|pane| {
-            TabItem::new(pane.symbol.clone(), format!("News — {}", pane.symbol))
-                .icon(&news::NEWS_ICON)
+            let (title, icon) = match pane {
+                Pane::News(_) => (format!("News — {}", pane.symbol()), &news::NEWS_ICON),
+                Pane::Chart(_) => (format!("Chart — {}", pane.symbol()), &chart::CHART_ICON),
+            };
+            TabItem::new(pane.key(), title).icon(icon)
         })
         .collect();
     let strip = TabStrip::new("pane-tabs", TabOrientation::Horizontal)
@@ -1683,10 +1767,26 @@ fn pane_area(s: &State, k: &Kit) -> El {
     let content = s
         .panes
         .iter()
-        .find(|pane| pane.symbol == active)
-        .map(|pane| {
-            let routes = news_routes(&pane.symbol, s.handle.clone());
-            news::pane(pane, k, &routes)
+        .find(|pane| pane.key() == active)
+        .map(|pane| match pane {
+            Pane::News(pane) => {
+                let routes = news_routes(&pane.symbol, s.handle.clone());
+                news::pane(pane, k, &routes)
+            }
+            Pane::Chart(pane) => {
+                let project: chart::ChartProject<State> = {
+                    let symbol = pane.symbol.clone();
+                    Rc::new(move |s: &mut State| {
+                        let found = s.chart_pane_mut(&symbol).is_some();
+                        if found {
+                            s.chart_pane_mut(&symbol).unwrap()
+                        } else {
+                            &mut s.detached_chart
+                        }
+                    })
+                };
+                chart::chart_pane(pane, &project, k, dark, layer)
+            }
         })
         .unwrap_or_else(|| col().key("pane-empty").w_full().h_full());
 
@@ -1730,7 +1830,8 @@ fn news_routes(symbol: &str, handle: Option<AppHandle<State>>) -> news::NewsRout
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let k = Kit::neutral(theme::dark(cx.system_dark()));
+    let dark = theme::dark(cx.system_dark());
+    let k = Kit::neutral(dark);
     let mut layer = Vec::new();
     let [top, right, bottom, left] = cx.safe_area();
     let padded = |el: El| {
@@ -1808,13 +1909,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body_content = if s.panes.is_empty() {
         market
     } else {
-        rune_kit::shell::SplitPane::horizontal(s.pane_split, market, pane_area(s, &k))
-            .key("pane-split")
-            .min_sizes(360.0, 280.0)
-            .on_change(|s: &mut State, ratio| {
-                s.pane_split = ratio;
-            })
-            .build(&k)
+        rune_kit::shell::SplitPane::horizontal(
+            s.pane_split,
+            market,
+            pane_area(s, &k, dark, &mut layer),
+        )
+        .key("pane-split")
+        .min_sizes(360.0, 280.0)
+        .on_change(|s: &mut State, ratio| {
+            s.pane_split = ratio;
+        })
+        .build(&k)
     };
 
     let body = col()
@@ -3273,22 +3378,22 @@ mod pane_tests {
 
         open_news_pane(&mut state, "AAPL".into());
         assert_eq!(state.panes.len(), 1);
-        assert_eq!(state.active_pane.as_deref(), Some("AAPL"));
+        assert_eq!(state.active_pane.as_deref(), Some("news-AAPL"));
 
         // Opening it again only activates it.
         open_news_pane(&mut state, "AAPL".into());
         assert_eq!(state.panes.len(), 1);
-        assert_eq!(state.active_pane.as_deref(), Some("AAPL"));
+        assert_eq!(state.active_pane.as_deref(), Some("news-AAPL"));
 
         // A second symbol is added and becomes the shown pane.
         open_news_pane(&mut state, "MSFT".into());
         assert_eq!(state.panes.len(), 2);
-        assert_eq!(state.active_pane.as_deref(), Some("MSFT"));
+        assert_eq!(state.active_pane.as_deref(), Some("news-MSFT"));
 
         // Closing it falls back to the remaining pane.
         close_news_pane(&mut state, "MSFT");
         assert_eq!(state.panes.len(), 1);
-        assert_eq!(state.active_pane.as_deref(), Some("AAPL"));
+        assert_eq!(state.active_pane.as_deref(), Some("news-AAPL"));
 
         // Headless runs never touch the state file.
         assert_eq!(state.save_error, None);
@@ -3341,11 +3446,7 @@ mod pane_tests {
         // The request rides until the panel's poll drains it.
         poll(&mut state, 0.0, &mut Tx::default());
         assert_eq!(
-            state
-                .panes
-                .iter()
-                .map(|p| p.symbol.as_str())
-                .collect::<Vec<_>>(),
+            state.panes.iter().map(|p| p.symbol()).collect::<Vec<_>>(),
             vec!["MSFT"],
             "the queued request opened the pane"
         );
@@ -3376,13 +3477,108 @@ mod pane_tests {
         poll(&mut state, 0.0, &mut Tx::default());
         assert_eq!(state.workspace, "Swing");
         assert_eq!(
-            state
-                .panes
-                .iter()
-                .map(|p| p.symbol.as_str())
-                .collect::<Vec<_>>(),
+            state.panes.iter().map(|p| p.symbol()).collect::<Vec<_>>(),
             vec!["MSFT"],
             "the target workspace's news panes replaced the old ones"
         );
+    }
+}
+
+#[cfg(test)]
+mod chart_pane_tests {
+    use super::*;
+    use rune::{Env, Key, Mods, Runtime};
+
+    #[test]
+    fn the_g_key_opens_a_rendered_chart_pane() {
+        let mut rt = Runtime::new(
+            State::new(None),
+            view,
+            (1080.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.poll = Some(poll);
+        rt.on_key = Some(app_key);
+        rt.frame(0.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.lists[0].table.select("AAPL"));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Text("g".into()),
+            mods: Mods::default(),
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.panes.len(), 1, "the chart pane opened");
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "AAPL"),
+            "the chart is rendered: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Analysis"),
+            "the analysis menu trigger is mounted: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Refresh"),
+            "the chart header is mounted: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn opening_a_chart_twice_activates_its_pane() {
+        let mut state = State::new(None);
+        open_chart(&mut state, "AAPL".into());
+        open_chart(&mut state, "MSFT".into());
+        assert_eq!(state.panes.len(), 2);
+        assert_eq!(state.active_pane.as_deref(), Some("chart-MSFT"));
+
+        // Opening an already-plotted symbol brings its pane forward.
+        open_chart(&mut state, "AAPL".into());
+        assert_eq!(state.panes.len(), 2, "no duplicate pane");
+        assert_eq!(state.active_pane.as_deref(), Some("chart-AAPL"));
+        assert_eq!(state.last_opened.as_deref(), Some("AAPL"));
+        assert_eq!(state.save_error, None, "headless runs never persist");
+    }
+
+    #[test]
+    fn a_workspace_switch_replaces_the_chart_panes() {
+        let mut state = State::new(None);
+        open_chart(&mut state, "AAPL".into());
+        let target = persist::Workspace {
+            charts: vec![persist::SavedChart {
+                symbol: "NVDA".into(),
+                window: persist::WindowBox::default(),
+                range_index: Some(2),
+                custom: None,
+                analysis: None,
+            }],
+            ..persist::Workspace::default()
+        };
+        begin_workspace_switch(
+            &mut state,
+            "Swing".into(),
+            persist::Workspace::default(),
+            target,
+        );
+        state.switching.as_mut().expect("switching").closing = 0;
+        poll(&mut state, 0.0, &mut Tx::default());
+        assert_eq!(state.workspace, "Swing");
+        assert_eq!(
+            state.panes.iter().map(|p| p.symbol()).collect::<Vec<_>>(),
+            vec!["NVDA"],
+            "the target workspace's chart panes replaced the old ones"
+        );
+        let Some(Pane::Chart(chart)) = state.panes.first() else {
+            panic!("a chart pane was restored");
+        };
+        assert_eq!(chart.range_index, 2, "the saved range rides along");
     }
 }

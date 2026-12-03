@@ -10,15 +10,15 @@ use std::time::{Duration, Instant};
 
 use rune::tok::type_;
 use rune::{
-    App, AppHandle, AppSpec, Color, Cx, Drag, El, Icon, Key, KeyEvent, LineCap, Path, Phase,
-    PointerButton, Shape, TextEdit, Transition, Tx, WindowGeometry, WindowHandle, WindowPlacement,
-    canvas, col, el, memo, row, text, text_input,
+    App, AppSpec, Color, Cx, Drag, El, Icon, Key, KeyEvent, LineCap, Path, Phase, PointerButton,
+    Shape, TextEdit, Transition, Tx, WindowGeometry, WindowPlacement, canvas, col, el, memo, row,
+    text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, Kit, Menu, MenuItem, Placement, RollingText, SegmentedControl, root,
 };
 
-use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::analysis;
 use crate::config::{ChartLine, YAxisSide};
@@ -44,103 +44,30 @@ pub static CHART_ICON: Icon = Icon {
     body: r#"<path d="M3 3v16a2 2 0 0 0 2 2h16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="m7 13 3-3 4 4 5-6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// The open chart windows by symbol (their handles). Shared by every Market Watch
-/// panel, so a symbol has one chart window across the whole app: a repeated open
-/// brings it forward instead of duplicating it.
-static OPEN_CHARTS: std::sync::Mutex<Option<HashMap<String, WindowHandle>>> =
-    std::sync::Mutex::new(None);
+/// Routes an interaction to the pane's state inside the host window's state. A
+/// pane closed mid-interaction routes into the host's fallback state, whose
+/// handlers are harmless.
+pub type ChartProject<S> = std::rc::Rc<dyn Fn(&mut S) -> &mut ChartState>;
 
-fn with_charts<R>(f: impl FnOnce(&mut HashMap<String, WindowHandle>) -> R) -> R {
-    let mut guard = OPEN_CHARTS.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(HashMap::new))
+/// Lands background fetch results on the UI thread (the host routes `apply` to
+/// the pane's state for `symbol`).
+pub trait ChartHost: Send + Sync + 'static {
+    fn land(&self, symbol: &str, apply: Box<dyn FnOnce(&mut ChartState) + Send>);
 }
 
-/// How many chart windows are open (workspace switches wait for them to close).
-pub fn open_count() -> usize {
-    with_charts(|charts| charts.len())
-}
+/// Lands fetch results into the standalone chart window's own state (`--chart`).
+#[derive(Clone)]
+struct SelfHost(rune::AppHandle<ChartState>);
 
-/// Closes every open chart window (a workspace switch); returns how many.
-pub fn close_all() -> usize {
-    let handles = with_charts(std::mem::take);
-    for handle in handles.values() {
-        handle.close();
-    }
-    handles.len()
-}
-
-/// Opens the chart window for a symbol, or brings the existing one forward. With
-/// `live` the window's geometry, range and overlays persist in the state file
-/// (headless runs and tests pass `false` so they never touch the user's state).
-pub fn open_window(
-    symbol: String,
-    live: bool,
-    placement: Option<persist::WindowBox>,
-    restored: Option<Restored>,
-) {
-    open_window_inner(symbol, live, placement, restored, true)
-}
-
-/// The workspace-restore variant: the window opens without taking keyboard focus
-/// from the panel the user is typing in.
-pub fn open_window_inactive(
-    symbol: String,
-    live: bool,
-    placement: Option<persist::WindowBox>,
-    restored: Option<Restored>,
-) {
-    open_window_inner(symbol, live, placement, restored, false)
-}
-
-fn open_window_inner(
-    symbol: String,
-    live: bool,
-    placement: Option<persist::WindowBox>,
-    restored: Option<Restored>,
-    focus: bool,
-) {
-    let key = format!("chart-{symbol}");
-    if with_charts(|charts| {
-        charts
-            .get(&key)
-            .map(|handle| {
-                handle.open();
-            })
-            .is_some()
-    }) {
-        return;
-    }
-    let mut spec = rune::WindowSpec::from_app(&key, app_for(&symbol, live, restored.clone()));
-    if !focus {
-        spec = spec.inactive();
-    }
-    if let Some(window) = placement
-        && !window.is_unset()
-    {
-        if window.position.is_some() {
-            spec = spec.window_placement(window.as_placement());
-        } else {
-            // Wayland: no position is observable, but size and maximized still restore.
-            spec.options.physical_size = Some((window.size[0], window.size[1]));
-            if window.maximized {
-                spec = spec.maximized(true);
+impl ChartHost for SelfHost {
+    fn land(&self, symbol: &str, apply: Box<dyn FnOnce(&mut ChartState) + Send>) {
+        let symbol = symbol.to_string();
+        self.0.update(move |s: &mut ChartState, tx: &mut Tx| {
+            if s.symbol == symbol {
+                apply(s);
             }
-        }
-    }
-    let handle = rune::open_window(spec);
-    with_charts(|charts| charts.insert(key, handle));
-    if live {
-        let record = placement.unwrap_or_default();
-        let restored = restored.unwrap_or_default();
-        if let Err(error) = persist::upsert_chart(
-            &symbol,
-            Some(record),
-            restored.range_index,
-            restored.custom,
-            restored.analysis.unwrap_or_default(),
-        ) {
-            eprintln!("rustytrade: {error}");
-        }
+            tx.instant();
+        });
     }
 }
 
@@ -277,8 +204,9 @@ pub struct ChartState {
     /// Whether this window saves to the state file (false for `--chart` debug runs
     /// and tests); gates the range saves too.
     persist_state: bool,
-    /// This app's own handle, used to land fetch results; `None` in tests.
-    handle: Option<AppHandle<ChartState>>,
+    /// Where fetch results land (the standalone window's own handle, or the
+    /// host panel's routed implementation); `None` in headless runs.
+    pub(crate) host: Option<std::sync::Arc<dyn ChartHost>>,
     /// Latest window placement, for the state file (`None` until reported; Wayland
     /// compositors never report one).
     pub window: Option<persist::WindowBox>,
@@ -292,7 +220,7 @@ pub struct ChartState {
 }
 
 impl ChartState {
-    pub fn new(handle: Option<AppHandle<ChartState>>) -> ChartState {
+    pub fn new(_host: Option<std::sync::Arc<dyn ChartHost>>) -> ChartState {
         ChartState {
             symbol: String::new(),
             range_index: 0,
@@ -311,7 +239,7 @@ impl ChartState {
             drag: None,
             saved_view: None,
             persist_state: false,
-            handle,
+            host: None,
             window: None,
             window_at: None,
             quitting: false,
@@ -335,27 +263,30 @@ impl ChartState {
         };
         self.status = ChartStatus::Loading;
 
-        let Some(handle) = self.handle.clone() else {
-            return;
+        let Some(host) = self.host.clone() else {
+            return; // headless: the fetch is dropped (tests apply their own candles)
         };
         let generation = self.generation;
         let symbol = self.symbol.clone();
         std::thread::spawn(move || {
             let result = provider::provider().fetch_candles(&symbol, &range);
-            handle.update(move |s: &mut ChartState, tx: &mut Tx| {
-                if s.symbol != symbol || s.generation != generation {
-                    return; // the symbol or range changed meanwhile
-                }
-                match result {
-                    Ok(candles) => {
-                        s.candles = candles;
-                        s.hover = None;
-                        s.status = ChartStatus::Ready;
+            let land_symbol = symbol.clone();
+            host.land(
+                &land_symbol,
+                Box::new(move |s: &mut ChartState| {
+                    if s.symbol != symbol || s.generation != generation {
+                        return; // the symbol or range changed meanwhile
                     }
-                    Err(error) => s.status = ChartStatus::Error(error),
-                }
-                tx.instant();
-            });
+                    match result {
+                        Ok(candles) => {
+                            s.candles = candles;
+                            s.hover = None;
+                            s.status = ChartStatus::Ready;
+                        }
+                        Err(error) => s.status = ChartStatus::Error(error),
+                    }
+                }),
+            );
         });
     }
 
@@ -403,10 +334,16 @@ pub struct Restored {
     pub analysis: Option<AnalysisToggles>,
 }
 
+/// Applies restored picker state to a chart state (pub(crate): the host panel
+/// seeds fresh chart panes with the workspace's saved range and overlays).
+pub(crate) fn restore_view(s: &mut ChartState, restored: Option<Restored>) {
+    apply_restored(s, restored)
+}
+
 /// Applies a picker state restored from the state file to a fresh chart state:
 /// the picker index, the applied custom window and its date fields, and the
 /// overlaid analyses (absent in older files: the defaults).
-fn restore_view(s: &mut ChartState, restored: Option<Restored>) {
+fn apply_restored(s: &mut ChartState, restored: Option<Restored>) {
     let Some(restored) = restored else {
         return;
     };
@@ -489,7 +426,6 @@ fn chart_poll(s: &mut ChartState, _clock: f64, tx: &mut Tx) -> bool {
 /// The window closed: drop its state-file entry, unless the whole app is quitting —
 /// then the chart should reopen on the next launch.
 fn chart_closed(s: &mut ChartState, _tx: &mut Tx) {
-    with_charts(|charts| charts.remove(&format!("chart-{}", s.symbol)));
     if s.quitting || rune::quitting() {
         return;
     }
@@ -598,7 +534,7 @@ pub fn app_for(symbol: &str, persist_state: bool, restored: Option<Restored>) ->
     let init_handle = handle.clone();
     let init_symbol = symbol.to_string();
     app.init(move || {
-        let mut state = ChartState::new(Some(init_handle));
+        let mut state = ChartState::new(Some(std::sync::Arc::new(SelfHost(init_handle))));
         state.symbol = init_symbol.clone();
         state.persist_state = persist_state;
         let config = crate::config::load();
@@ -1453,10 +1389,25 @@ pub fn window_view(s: &ChartState, cx: &mut Cx<ChartState>) -> El {
                     .color(k.c.text_muted),
             );
     }
-    chart_body(s, &k, theme::dark(cx.system_dark()))
+    // The standalone window's state IS the chart state: an identity project.
+    let project: ChartProject<ChartState> = Rc::new(|s: &mut ChartState| s);
+    let mut layer = Vec::new();
+    root(
+        chart_pane(s, &project, &k, theme::dark(cx.system_dark()), &mut layer),
+        layer,
+    )
 }
 
-fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
+/// The chart pane's view, embedded in the host panel: interactions route through
+/// `project` into the host state; overlays (the Analysis menu) mount in the
+/// host's layer. Returns the pane body without a `root` wrapper.
+pub fn chart_pane<S: 'static>(
+    s: &ChartState,
+    project: &ChartProject<S>,
+    k: &Kit,
+    dark: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let ready = s.status == ChartStatus::Ready && !s.candles.is_empty();
     let intraday = s.active_range().is_some_and(|r| r.is_intraday());
 
@@ -1550,15 +1501,29 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
     // Price-action analyses, one checkbox item per overlay in a pull-down
     // menu, so the list can grow with new analyses without crowding the
     // header. With none active the plot is the plain close line.
-    let mut layer = Vec::new();
-    let analysis_menu = analysis_menu(s, k, &mut layer);
+    let analysis_menu = analysis_menu(s, project, k, layer);
 
     let closes: Vec<f64> = s.candles.iter().map(|c| c.close).collect();
+    // ESC while the pane has focus: cancel a drag selection in progress, else
+    // restore the picker state saved before the last drag selection (the
+    // standalone window's app-level handler does the same).
+    let esc_project = project.clone();
     let mut body = col()
         .w_full()
         .h_full()
         .gap(10.0)
         .fill(crate::theme::page_fill(k))
+        .on_key(move |hs: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+            if ev.key != Key::Escape {
+                return false;
+            }
+            let c = esc_project(hs);
+            if c.drag.take().is_some() {
+                c.hover = None;
+                return true;
+            }
+            restore_saved_view(c)
+        })
         .child(header)
         .child(row().w_full().gap(8.0).child(picker).child(analysis_menu))
         .child(chart_custom_row(s, k));
@@ -2025,33 +1990,46 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         body = body.child(strip);
     }
 
-    root(body, layer)
+    body
 }
 
 /// The analysis pull-down menu: one checkbox item per overlay, toggling it
 /// without closing the menu (checkbox items stay open, per the kit's menu
 /// pattern). New analyses join as one more item.
 /// The toggle closures call `save_view` so a change is persisted immediately.
-fn analysis_menu(s: &ChartState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn analysis_menu<S: 'static>(
+    s: &ChartState,
+    project: &ChartProject<S>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
     let open = s.analysis_menu_open;
     let trigger = Button::new("Analysis")
         .variant(ButtonVariant::Ghost)
         .expanded(open)
-        .on_press(|s: &mut ChartState| s.analysis_menu_open = !s.analysis_menu_open)
+        .on_press({
+            let project = project.clone();
+            move |hs: &mut S| project(hs).analysis_menu_open = !project(hs).analysis_menu_open
+        })
         .build(k);
     let check = |label: &str, on: bool, toggle: fn(&mut AnalysisToggles)| {
+        let project = project.clone();
         MenuItem::new(label)
             .checked(on)
-            .on_select(move |s: &mut ChartState| {
-                toggle(&mut s.analysis);
-                save_view(s);
+            .on_select(move |hs: &mut S| {
+                let c = project(hs);
+                toggle(&mut c.analysis);
+                save_view(c);
             })
     };
     Menu::new("chart-analysis")
         .trigger(trigger)
         .placement(Placement::BottomStart)
         .open(open)
-        .on_close(|s: &mut ChartState| s.analysis_menu_open = false)
+        .on_close({
+            let project = project.clone();
+            move |hs: &mut S| project(hs).analysis_menu_open = false
+        })
         .group_label("Price action")
         .item(check("Support / Resistance", s.analysis.levels, |a| {
             a.levels = !a.levels
