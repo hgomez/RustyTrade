@@ -32,3 +32,12 @@ serde_json = "1"
 
 [profile.release]
 lto = true
+
+# cargo-crush analyze recommendations: dev builds keep file:line backtraces
+# but skip full debug info (mostly link time and binary size in dev).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
