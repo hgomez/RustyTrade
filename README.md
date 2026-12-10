@@ -231,6 +231,11 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+After dependency changes, clean the stale build artifacts cargo leaves in `target/`
+with [`cargo-crush`](https://crates.io/crates/cargo-crush) (`cargo install cargo-crush
+--locked`, then `cargo crush gc`; `cargo crush test`/`clippy` wrap those commands the
+same way).
+
 ## Troubleshooting
 
 - **Window positions are not restored (Wayland)**: the Wayland protocol exposes no
