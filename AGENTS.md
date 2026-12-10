@@ -43,6 +43,15 @@ Update the docs with **every** behaviour-changing commit:
 - No hardcoded secrets (none needed: the Yahoo endpoint is unauthenticated).
 - Prefer the standard library; add dependencies only with a clear rationale and a
   `docs/DECISIONS.md` entry when the choice is architectural.
+- **Clean stale build artifacts after dependency changes** with `cargo-crush`:
+  cargo never deletes superseded units from `target/`, so every dependency bump,
+  feature change or toolchain update leaves obsolete copies behind (this repo's
+  `target/` easily reaches several GB). After any `Cargo.toml`/`Cargo.lock` change,
+  run `cargo crush gc`; heavier commands can be wrapped instead (`cargo crush test`,
+  `cargo crush clippy --all-targets`, …). Install once with
+  `cargo install cargo-crush --locked` (Unix only, Rust ≥ 1.89 — matches CI's
+  ubuntu runners and the pinned toolchain). `cargo crush analyze` additionally
+  reports build-size warnings worth acting on.
 - Tests accompany every behaviour change, including edge and error paths. Headless
   runtime tests use `rune::Runtime` with `Env::new(..)` and assert on
   `rt.elements()`; network tests are `#[ignore]`-marked and run explicitly.
@@ -54,6 +63,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree   # headless render + element dump
+cargo crush gc   # after dependency changes: delete stale target/ units (see Code standards)
 ```
 
 ## Project layout
