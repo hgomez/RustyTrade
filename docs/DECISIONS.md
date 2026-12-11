@@ -14,10 +14,11 @@ verifying UI without a display.
 - **Pin strategy:** `rune` and `rune-kit` are git dependencies pinned to a specific
   commit of Rune's `dev` branch (never rewritten), and the workspace root `Cargo.toml`
   mirrors Rune's `[patch.crates-io]` table (winit, sctk-adwaita, parley_engine,
-  wgpu-hal, naga, accesskit_*) at the same URL and rev. Cargo does not inherit patches
-  from a dependency; omitting one breaks compilation (winit/sctk-adwaita) or
-  accessibility/graphics behaviour.
-- **Consequence:** bumps are explicit: new SHA on all 10 lines, then `cargo check`
+  wgpu-hal, naga) at the same URL and rev. Cargo does not inherit patches from a
+  dependency; omitting one breaks compilation. Since Rune's 9480ffee the AccessKit
+  adapters are path dependencies inside Rune's checkout and are no longer patched
+  by apps.
+- **Consequence:** bumps are explicit: new SHA on all 7 lines, then `cargo check`
   and check for "Patch … was not used" warnings.
 
 ## D-002 — Data source: Yahoo Finance `v8/finance/chart` endpoint

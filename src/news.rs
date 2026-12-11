@@ -413,7 +413,7 @@ fn reading_header(s: &NewsState, article: &Article, k: &Kit) -> El {
         .key("article-back");
     let link = article.link.clone();
     let browser = Button::new("Browser")
-        .on_press_tx(move |_: &mut NewsState, tx: &mut Tx| {
+        .on_press(move |_: &mut NewsState, tx: &mut Tx| {
             let _ = tx.open_url(&link);
         })
         .build(k);

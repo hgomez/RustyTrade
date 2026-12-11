@@ -114,10 +114,7 @@ impl Settings {
     /// Window creation options for every app: compositor transparency for
     /// `transparent` windows, default options otherwise.
     pub fn window_options(&self) -> WindowOptions {
-        WindowOptions {
-            transparent: self.transparent(),
-            ..WindowOptions::default()
-        }
+        WindowOptions::default().transparent(self.transparent())
     }
 
     /// The native window chrome's colour scheme for a forced palette (`None`:
