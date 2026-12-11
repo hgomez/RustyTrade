@@ -32,7 +32,7 @@ jobs:
       # against checksums.txt and its SLSA build-provenance attestation.
       - uses: getplumber/plumber@35d38449efa72a2192dc82fb9ff1fff9b169fd17 # v0.7.37
         with:
-          version: v0.7.32
+          version: v0.7.37
           # Gate at 90 points: a PR whose Plumber Score drops below 90 fails
           # the job. The repo currently scores 100/100 — a PR that degrades
           # it to 90–99 passes, anything lower is blocked.

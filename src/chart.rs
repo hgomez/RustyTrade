@@ -2174,7 +2174,11 @@ mod tests {
             .ops
             .iter()
             .filter_map(|op| match op {
-                Op::Fill { points, color } => {
+                Op::Fill {
+                    points,
+                    color,
+                    anti_alias: _,
+                } => {
                     assert_eq!(color.r, 0.0, "hue preserved");
                     let mid = points.iter().map(|p| p[1]).sum::<f32>() / points.len() as f32;
                     Some((mid, color.a))
