@@ -1,6 +1,6 @@
 [package]
 name = "rustytrade"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "A simple spreadsheet-style market quote viewer built with the Rune UI framework and Yahoo Finance data"
 license = "MIT"
