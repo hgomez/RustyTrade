@@ -26,7 +26,10 @@ Update the docs with **every** behaviour-changing commit:
   mirrored `[patch.crates-io]` block (same URL, same rev, on every Rune line). When
   bumping, copy Rune's current `[patch.crates-io]` table at that rev, set all lines to
   the new rev, run `cargo check`, and confirm there are no
-  "Patch … was not used in the crate graph" warnings.
+  "Patch … was not used in the crate graph" warnings — a stale lockfile can leave a
+  newly patched crate on its old registry resolution; force it with
+  `cargo update -p <crate>`. Verify with Rune's `scripts/check_rune_pins.py`
+  (`--rune-manifest` = Rune's root `Cargo.toml` at the pinned rev).
 - Do not add UI dependencies (egui, iced, slint, …); the UI is Rune + `rune-kit`.
 - Follow Rune idioms: `#![forbid(unsafe_code)]` at crate root; `State` + `view(s, cx)`
   pattern; background work on threads landing via `AppHandle::update`; timers via
