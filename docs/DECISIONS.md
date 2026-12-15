@@ -13,13 +13,17 @@ verifying UI without a display.
 
 - **Pin strategy:** `rune` and `rune-kit` are git dependencies pinned to a specific
   commit of Rune's `dev` branch (never rewritten), and the workspace root `Cargo.toml`
-  mirrors Rune's `[patch.crates-io]` table (winit, sctk-adwaita, parley_engine,
-  wgpu-hal, naga) at the same URL and rev. Cargo does not inherit patches from a
-  dependency; omitting one breaks compilation. Since Rune's 9480ffee the AccessKit
-  adapters are path dependencies inside Rune's checkout and are no longer patched
-  by apps.
-- **Consequence:** bumps are explicit: new SHA on all 7 lines, then `cargo check`
-  and check for "Patch … was not used" warnings.
+  mirrors Rune's `[patch.crates-io]` table at that rev (currently wgpu, wgpu-hal,
+  naga, parley_engine) at the same URL and rev. Cargo does not inherit patches from a
+  dependency; omitting one breaks compilation. Rune's other forks (the AccessKit
+  adapters, tiny-skia-path) are path dependencies inside Rune's checkout and never
+  need app-side patches. Rune ships `scripts/check_rune_pins.py`, which verifies the
+  agreement on every bump (one URL and rev on all Rune lines, the patch list matching
+  Rune's exactly, one locked source in `Cargo.lock`).
+- **Consequence:** bumps are explicit: new SHA on every Rune line (six today), then
+  `cargo check` with zero "Patch … was not used" warnings, and `check_rune_pins.py`
+  green. A stale lockfile can leave a newly patched crate on its old registry
+  resolution (the warning above); force it with `cargo update -p <crate>`.
 
 ## D-002 — Data source: Yahoo Finance `v8/finance/chart` endpoint
 

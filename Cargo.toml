@@ -6,25 +6,27 @@ description = "A simple spreadsheet-style market quote viewer built with the Run
 license = "MIT"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "9480ffee69c3d7fde40ef65d72b453297f917644", features = [
+rune = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971", features = [
     "native-file-dialog",
 ] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "9480ffee69c3d7fde40ef65d72b453297f917644" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 ureq = { version = "3", features = ["json"] }
 
 # Rune does not inherit patches from its dependency graph; every patch below must
 # stay on the same URL and the same `rev` as the `rune` dependency itself.
-# When bumping `rev`, mirror Rune's own `[patch.crates-io]` table at that revision.
-# Since rev 9480ffee the AccessKit adapters are path dependencies inside Rune's
-# checkout and no longer need an app-side patch (see Rune's README, "Depending on Rune").
+# When bumping `rev`, mirror Rune's own `[patch.crates-io]` table at that revision
+# exactly (Rune's scripts/check_rune_pins.py verifies the match). The AccessKit
+# adapters and tiny-skia-path are path dependencies inside Rune's checkout and
+# need no app-side patch (see Rune's README, "Depending on Rune"). At the pinned
+# rev Rune no longer patches winit/sctk-adwaita (upstream crates are used) and
+# additionally patches the vendored wgpu next to wgpu-hal, naga and parley_engine.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "9480ffee69c3d7fde40ef65d72b453297f917644" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "9480ffee69c3d7fde40ef65d72b453297f917644" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "9480ffee69c3d7fde40ef65d72b453297f917644" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "9480ffee69c3d7fde40ef65d72b453297f917644" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "9480ffee69c3d7fde40ef65d72b453297f917644" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
 
 [dev-dependencies]
 serde_json = "1"
