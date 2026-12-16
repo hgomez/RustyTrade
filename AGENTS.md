@@ -22,10 +22,11 @@ Update the docs with **every** behaviour-changing commit:
 
 ## Rune framework rules
 
-- Rune is pinned by commit SHA of its `dev` branch in `Cargo.toml`, together with the
-  mirrored `[patch.crates-io]` block (same URL, same rev, on every Rune line). When
-  bumping, copy Rune's current `[patch.crates-io]` table at that rev, set all lines to
-  the new rev, run `cargo check`, and confirm there are no
+- Rune is pinned by commit SHA of its `dev` branch in `Cargo.toml`; every Rune line shares
+  one URL and one rev. Since rev `4aca5c97` Rune ships zero vendored crates, so no
+  `[patch.crates-io]` entries are required (Rune's README, "Depending on Rune"); when
+  bumping, copy Rune's current `[patch.crates-io]` table at that rev — empty today — and
+  set all Rune lines to the new rev. Run `cargo check` and confirm there are no
   "Patch … was not used in the crate graph" warnings — a stale lockfile can leave a
   newly patched crate on its old registry resolution; force it with
   `cargo update -p <crate>`. Verify with Rune's `scripts/check_rune_pins.py`

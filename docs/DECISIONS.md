@@ -12,16 +12,18 @@ own renderer, text and layout stack, and a headless CLI (`--snap`, `--tree`) for
 verifying UI without a display.
 
 - **Pin strategy:** `rune` and `rune-kit` are git dependencies pinned to a specific
-  commit of Rune's `dev` branch (never rewritten), and the workspace root `Cargo.toml`
-  mirrors Rune's `[patch.crates-io]` table at that rev (currently wgpu, wgpu-hal,
-  naga, parley_engine) at the same URL and rev. Cargo does not inherit patches from a
-  dependency; omitting one breaks compilation. Rune's other forks (the AccessKit
-  adapters, tiny-skia-path) are path dependencies inside Rune's checkout and never
-  need app-side patches. Rune ships `scripts/check_rune_pins.py`, which verifies the
-  agreement on every bump (one URL and rev on all Rune lines, the patch list matching
-  Rune's exactly, one locked source in `Cargo.lock`).
-- **Consequence:** bumps are explicit: new SHA on every Rune line (six today), then
-  `cargo check` with zero "Patch … was not used" warnings, and `check_rune_pins.py`
+  commit of Rune's `dev` branch (never rewritten). Since rev `4aca5c97` (2026-12-16)
+  Rune ships zero vendored crates — the GPU backends, accessibility bridges, windowing,
+  text and SVG stacks all live in first-party workspace crates — so no
+  `[patch.crates-io]` entries are required downstream (Rune's README, "Depending on
+  Rune"); the former wgpu/wgpu-hal/naga/parley_engine patch block was removed. Rune
+  ships `scripts/check_rune_pins.py`, which verifies the agreement on every bump (one
+  URL and rev on all Rune lines, the patch list matching Rune's exactly, one locked
+  source in `Cargo.lock`).
+- **Consequence:** bumps are explicit: new SHA on every Rune line (two today), mirror
+  Rune's `[patch.crates-io]` table at that rev (empty today; Cargo does not inherit
+  patches from a dependency, so omitting a needed one breaks compilation), then
+  `cargo check` with zero "Patch … was not used" warnings and `check_rune_pins.py`
   green. A stale lockfile can leave a newly patched crate on its old registry
   resolution (the warning above); force it with `cargo update -p <crate>`.
 
