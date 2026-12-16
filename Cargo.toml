@@ -6,27 +6,20 @@ description = "A simple spreadsheet-style market quote viewer built with the Run
 license = "MIT"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971", features = [
+rune = { git = "https://github.com/anomalyco/rune", rev = "4aca5c979586990c7833a9ab665d6fe831eb8516", features = [
     "native-file-dialog",
 ] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4aca5c979586990c7833a9ab665d6fe831eb8516" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 ureq = { version = "3", features = ["json"] }
 
-# Rune does not inherit patches from its dependency graph; every patch below must
-# stay on the same URL and the same `rev` as the `rune` dependency itself.
-# When bumping `rev`, mirror Rune's own `[patch.crates-io]` table at that revision
-# exactly (Rune's scripts/check_rune_pins.py verifies the match). The AccessKit
-# adapters and tiny-skia-path are path dependencies inside Rune's checkout and
-# need no app-side patch (see Rune's README, "Depending on Rune"). At the pinned
-# rev Rune no longer patches winit/sctk-adwaita (upstream crates are used) and
-# additionally patches the vendored wgpu next to wgpu-hal, naga and parley_engine.
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "3c791263323adfbae011b066441ac582334d3971" }
+# Since rev 4aca5c97 Rune ships zero vendored crates: the GPU backends,
+# accessibility bridges, windowing, text and SVG stacks all live in first-party
+# workspace crates, and no `[patch.crates-io]` entries are required downstream
+# (see Rune's README, "Depending on Rune"). The former wgpu/wgpu-hal/naga/
+# parley_engine patches are therefore removed. Every Rune line keeps one URL and
+# one rev; Rune's scripts/check_rune_pins.py verifies that on each bump.
 
 [dev-dependencies]
 serde_json = "1"

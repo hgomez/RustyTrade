@@ -268,11 +268,14 @@ same way).
 
 ## Rune pin
 
-Rune is pinned to the `dev` branch by commit SHA in `Cargo.toml`, together with the
-`[patch.crates-io]` block required by Rune's own manifest (see
+Rune is pinned to the `dev` branch by commit SHA in `Cargo.toml`. Since rev
+`4aca5c97` Rune ships zero vendored crates, so no `[patch.crates-io]` entries are
+required downstream (see
 [Depending on Rune](https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md#depending-on-rune)).
-To bump: pick the new `dev` commit, set it on `rune`, `rune-kit` and every patch line,
-then run `cargo check` and watch for "Patch … was not used" warnings.
+To bump: pick the new `dev` commit, set it on `rune` and `rune-kit`, mirror Rune's
+`[patch.crates-io]` table at that rev (empty today), run `cargo check` and watch for
+"Patch … was not used" warnings, then verify with Rune's
+`scripts/check_rune_pins.py`.
 
 ## License
 
