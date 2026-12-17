@@ -113,6 +113,9 @@ cargo crush gc   # after dependency changes: delete stale target/ units (see Cod
   workflow's `build-linux` job.
 - `.github/workflows/docker.yml` — multi-arch (amd64/arm64) image build and GHCR
   publish (`edge` from `main`, `X.Y.Z`+`latest` from `vX.Y.Z` tags).
+- `.github/dependabot.yml` — weekly automated updates for the Cargo manifest
+  (Rune's git-pinned crates ignored), the SHA-pinned GitHub Actions and the
+  digest-pinned Dockerfile (D-027).
 - `docs/DECISIONS.md` — architecture decision records.
 
 ## Git

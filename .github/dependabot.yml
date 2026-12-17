@@ -1,0 +1,49 @@
+# Dependabot configuration (docs/DECISIONS.md D-027).
+#
+# Three ecosystems are covered, each matching one of the repository's pinned
+# surfaces: the Cargo manifest (with its committed lockfile), the SHA-pinned
+# GitHub Actions, and the digest-pinned Dockerfile. Commit messages follow
+# the Conventional Commits convention (AGENTS.md, "Git").
+version: 2
+updates:
+  # Rust dependencies. Dependabot updates Cargo.toml and Cargo.lock in the
+  # same PR; the lockfile is committed, so both stay in sync.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    ignore:
+      # Rune is pinned by commit SHA of its dev branch (AGENTS.md, "Rune
+      # framework rules"); Dependabot cannot bump git revs, and the pin is a
+      # deliberate decision, not something to auto-update. The ignores document
+      # the policy and keep the two workspace crates out of future updates.
+      - dependency-name: rune
+      - dependency-name: rune-kit
+
+  # GitHub Actions. Every action is SHA-pinned with a `# vX.Y.Z` version
+  # comment; Dependabot updates the SHA and the comment together. The Plumber
+  # allowlist (D-019) admits the used actions by name, so version bumps do not
+  # trip the security gate.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+
+  # Dockerfile base images. `debian:13-slim` is pinned by manifest-list digest
+  # (D-025); Dependabot keeps the tag and updates the digest on both FROM
+  # lines in one PR, preserving the "one pinned base, two stages" invariant.
+  # The rustup-init checksums are not dependency entries and stay untouched.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
