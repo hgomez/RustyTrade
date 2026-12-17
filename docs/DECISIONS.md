@@ -812,3 +812,26 @@ line:
   padding and the page, rows and panels keep their own translucent-on-page
   look. Composite transparency needs a compositor (on X11, a compositing
   window manager).
+
+## D-027 — Dependabot: weekly automated updates on the three pinned surfaces
+
+**Decision:** `.github/dependabot.yml` enables Dependabot on the repository's
+pinned surfaces — the Cargo manifest, the SHA-pinned GitHub Actions and the
+digest-pinned Dockerfile — on a weekly schedule, with PRs titled through
+Conventional Commits (`chore(deps): …`, see AGENTS.md, "Git"):
+
+- **Cargo.** Dependabot updates `Cargo.toml` and the committed `Cargo.lock` in
+  the same PR, so the lockfile never drifts. `rune` and `rune-kit` are
+  explicitly ignored: they are pinned by commit SHA of Rune's `dev` branch
+  (AGENTS.md, "Rune framework rules"), a deliberate decision Dependabot must
+  not touch — it cannot bump git revs anyway. The open-PR limit is 5.
+- **GitHub Actions.** Every action is SHA-pinned with a `# vX.Y.Z` version
+  comment — exactly the format Dependabot understands; it rewrites the SHA and
+  the comment together. The Plumber allowlist (D-019) admits the used actions
+  by name, so version bumps do not trip the security gate.
+- **Docker.** The `debian:13-slim` digest pin (D-025) is preserved rather than
+  abandoned: Dependabot keeps the tag and refreshes the digest on both `FROM`
+  lines in one PR, maintaining the "one pinned base, two stages" invariant.
+  The checksum-verified `rustup-init` downloads are not dependency entries, so
+  they stay untouched and the Dockerfile/`release.yml` sync invariant (D-025)
+  is unaffected.
