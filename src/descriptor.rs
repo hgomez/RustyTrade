@@ -13,6 +13,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Serializes a value to a YAML document; `serde-saphyr` exposes writers rather
+/// than a `to_string` entry point, so the document is written into a `String`.
+fn to_yaml_string<T: Serialize>(value: &T) -> Result<String, String> {
+    let mut text = String::new();
+    serde_saphyr::to_fmt_writer(&mut text, value).map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
 /// A named list of symbols a quote-sheet window shows.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Descriptor {
@@ -56,14 +64,13 @@ pub fn load(path: &Path) -> Result<Descriptor, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let descriptor: Descriptor =
-        serde_yaml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        serde_saphyr::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
     Ok(descriptor)
 }
 
 /// Writes a descriptor file, creating parent directories as needed.
 pub fn save(path: &Path, descriptor: &Descriptor) -> Result<(), String> {
-    let text =
-        serde_yaml::to_string(descriptor).map_err(|e| format!("serialize descriptor: {e}"))?;
+    let text = to_yaml_string(descriptor).map_err(|e| format!("serialize descriptor: {e}"))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }

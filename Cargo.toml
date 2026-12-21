@@ -11,7 +11,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "45ad38fb6a238a2ae3930
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45ad38fb6a238a2ae393004c6898fd9894863770" }
 serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
+serde-saphyr = "3.1"
 ureq = { version = "3", features = ["json"] }
 
 # Since rev 4aca5c97 Rune ships zero vendored crates: the GPU backends,
