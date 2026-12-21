@@ -70,6 +70,12 @@ cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree   # head
 cargo crush gc   # after dependency changes: delete stale target/ units (see Code standards)
 ```
 
+Before each release, also verify the pinned `rustup-init` SHA-256 checksums
+still match static.rust-lang.org (a stale pin fails the Docker build and the
+release `build-linux` job at the `sha256sum -c` step): run the loop in
+[BUILD.md](BUILD.md), "Pre-release checklist", and refresh
+`Dockerfile` + `.github/workflows/release.yml` together on a mismatch.
+
 ## Project layout
 
 - `src/main.rs` — app state, view, scheduling, state tests.
@@ -110,7 +116,8 @@ cargo crush gc   # after dependency changes: delete stale target/ units (see Cod
 - `src/time.rs` — UTC date helpers with round-trip tests.
 - `Dockerfile`, `.dockerignore` — the two-stage container build on a digest-pinned
   `debian:13-slim` (D-025); rustup-init checksums stay in sync with the release
-  workflow's `build-linux` job.
+  workflow's `build-linux` job and are re-verified before every release
+  (BUILD.md, "Pre-release checklist").
 - `.github/workflows/docker.yml` — multi-arch (amd64/arm64) image build and GHCR
   publish (`edge` from `main`, `X.Y.Z`+`latest` from `vX.Y.Z` tags).
 - `.github/dependabot.yml` — weekly automated updates for the Cargo manifest
