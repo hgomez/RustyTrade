@@ -74,6 +74,28 @@ cargo test
 cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree
 ```
 
+Also verify the pinned `rustup-init` SHA-256 checksums still match what
+static.rust-lang.org serves — the binary moves with every rustup release, and
+a stale pin fails the Docker build and the release `build-linux` job at the
+`sha256sum -c` step (this bit the v0.2.6 release; 1.29.4 shipped fresh
+binaries):
+
+```sh
+for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+  var="RUSTUP_INIT_SHA256_${triple^^}"; var=${var//-/_}
+  pinned=$(grep -oP "(?<=${var}=)[0-9a-f]{64}" Dockerfile)
+  actual=$(curl --proto '=https' --tlsv1.2 -fsSL \
+    "https://static.rust-lang.org/rustup/dist/${triple}/rustup-init" \
+    | sha256sum | cut -d' ' -f1)
+  if [ "$pinned" = "$actual" ]; then echo "ok   $triple"
+  else echo "MISMATCH $triple: pinned $pinned, actual $actual"; fi
+done
+```
+
+On a mismatch, refresh both checksums (Dockerfile `ARG`s and the
+`build-linux` env of `.github/workflows/release.yml`, together per the
+D-025 sync invariant) in the same release PR.
+
 ## Release process
 
 Releases are cut from `main` by pushing a `vX.Y.Z` tag. The
@@ -98,7 +120,9 @@ field in `Cargo.toml`.
    (README features/commands, `docs/DECISIONS.md`, `AGENTS.md`), per the repo's
    documentation-upkeep rule.
 
-3. **Run the pre-release checklist** above.
+3. **Run the pre-release checklist** above — including the `rustup-init`
+   checksum verification: a stale pin is only caught at build time
+   otherwise, which fails the Docker and `build-linux` jobs mid-release.
 
 4. **Commit, merge to `main` and tag** (Conventional Commits; never commit
    directly to `main` without asking — push a branch and merge, or get
