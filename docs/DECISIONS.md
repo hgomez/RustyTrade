@@ -859,3 +859,21 @@ through its `unsafe-libyaml` dependency) to `serde-saphyr 3.1`:
   and empty-container spellings may differ), which is harmless: every save rewrites
   the whole file, and the ~30 existing config/descriptor/persist tests, including
   corrupt-file fallbacks, pass unchanged.
+
+## D-029 — Agent workflow: propose a plan before writing code
+
+**Date:** agent conventions · **Status:** accepted
+
+Development work (new features, refactors, multi-step changes) starts with a
+**proposed plan** that must be agreed on before any code is written. The plan
+states the scope, the affected files/modules, the implementation steps and how
+the result will be verified (the verification checklist of AGENTS.md).
+
+- **Why:** implementation drift is cheap to correct before the first commit and
+  expensive after; a plan also surfaces scope questions (naming, module layout,
+  ADR-worthy choices) up front, and it lets the requester course-correct without
+  reviewing code.
+- **Exemptions:** trivial mechanical changes proceed directly — typo fixes,
+  documentation updates, version bumps, single-dependency refreshes.
+- **Where it lives:** `AGENTS.md`, "Workflow: plan before code"; this entry
+  records the decision, the file states the rule.
