@@ -6,10 +6,10 @@ description = "A simple spreadsheet-style market quote viewer built with the Run
 license = "MIT"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "45ad38fb6a238a2ae393004c6898fd9894863770", features = [
+rune = { git = "https://github.com/anomalyco/rune", rev = "2e1b499dfbc364ae6028f4c60e77cdf2c4dac4ac", features = [
     "native-file-dialog",
 ] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45ad38fb6a238a2ae393004c6898fd9894863770" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "2e1b499dfbc364ae6028f4c60e77cdf2c4dac4ac" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 ureq = { version = "3", features = ["json"] }
