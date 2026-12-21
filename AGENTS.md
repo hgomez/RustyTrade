@@ -20,6 +20,14 @@ Update the docs with **every** behaviour-changing commit:
   theming. Update existing entries instead of adding near-duplicates.
 - `AGENTS.md` — when conventions change or a new project-specific rule appears.
 
+## Workflow: plan before code
+
+Before starting development (new features, refactors, multi-step changes), propose
+a plan first and wait for agreement: scope, affected files/modules, implementation
+steps and how the result will be verified. Do not start writing code before the
+plan is approved. Trivial mechanical changes (typo fixes, doc updates, version
+bumps, single-dependency refreshes) may proceed directly.
+
 ## Rune framework rules
 
 - Rune is pinned by commit SHA of its `dev` branch in `Cargo.toml`; every Rune line shares
