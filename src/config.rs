@@ -120,7 +120,7 @@ fn path() -> PathBuf {
 /// cannot be read or parsed falls back to defaults with the reason on stderr.
 fn load_at(path: &Path) -> Config {
     match std::fs::read_to_string(path) {
-        Ok(text) => match serde_yaml::from_str::<Config>(&text) {
+        Ok(text) => match serde_saphyr::from_str::<Config>(&text) {
             Ok(config) => config,
             Err(error) => {
                 eprintln!(

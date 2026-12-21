@@ -37,7 +37,7 @@ impl Appearance {
     /// Parses a CLI value (`auto`, `light`, `dark`, `transparent`), like the config
     /// file's deserialization but with a caller-chosen error.
     pub fn parse(value: &str) -> Option<Self> {
-        serde_yaml::from_str(value).ok()
+        serde_saphyr::from_str(value).ok()
     }
 
     /// The lowercase name, as accepted in the config file and on the command line.

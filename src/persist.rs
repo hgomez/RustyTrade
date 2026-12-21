@@ -17,6 +17,14 @@ use std::sync::Mutex;
 use rune::WindowPlacement;
 use serde::{Deserialize, Serialize};
 
+/// Serializes a value to a YAML document; `serde-saphyr` exposes writers rather
+/// than a `to_string` entry point, so the document is written into a `String`.
+fn to_yaml_string<T: Serialize>(value: &T) -> Result<String, String> {
+    let mut text = String::new();
+    serde_saphyr::to_fmt_writer(&mut text, value).map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
 /// A saved window geometry: physical pixels plus the scale they were measured at.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowBox {
@@ -176,7 +184,7 @@ static CLOSED_SHEETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 fn load_at(path: &Path) -> Option<SavedState> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let state = match serde_yaml::from_str::<SavedState>(&text) {
+            let state = match serde_saphyr::from_str::<SavedState>(&text) {
                 Ok(state) => state,
                 Err(error) => {
                     eprintln!(
@@ -206,7 +214,7 @@ pub fn load() -> Option<SavedState> {
 
 /// Rewrites a state file with `state`.
 fn save_to(path: &Path, state: &SavedState) -> Result<(), String> {
-    let text = serde_yaml::to_string(state).map_err(|e| format!("serialize state: {e}"))?;
+    let text = to_yaml_string(state).map_err(|e| format!("serialize state: {e}"))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }

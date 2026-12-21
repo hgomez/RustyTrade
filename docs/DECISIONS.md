@@ -202,9 +202,10 @@ positions) are saved automatically and restored at launch.
 
 - **Format and location:** one YAML file,
   `$XDG_CONFIG_HOME/rustytrade/state.yaml` (or `$HOME/.config/...`), overridable with
-  `RUSTYTRADE_STATE`. YAML keeps the file hand-editable (serde_yaml, D-002's
-  "no date/config crates beyond need" spirit excepted by the explicit feature request);
-  a corrupt or unreadable file falls back to an empty state with the reason on stderr
+  `RUSTYTRADE_STATE`. YAML keeps the file hand-editable (a safe-Rust YAML crate,
+  serde-saphyr, D-028 — D-002's "no date/config crates beyond need" spirit excepted
+  by the explicit feature request); a corrupt or unreadable file falls back to an
+  empty state with the reason on stderr
   rather than blocking launch. Geometry is stored as physical pixels plus the scale
   (`persist::WindowBox`), mirroring `rune::WindowPlacement`, which is not `Serialize`.
 - **Who saves what:** the watchlist app saves its membership (on add/remove, flagged
@@ -835,3 +836,26 @@ Conventional Commits (`chore(deps): …`, see AGENTS.md, "Git"):
   The checksum-verified `rustup-init` downloads are not dependency entries, so
   they stay untouched and the Dockerfile/`release.yml` sync invariant (D-025)
   is unaffected.
+
+## D-028 — YAML serialization: `serde-saphyr` instead of the deprecated `serde_yaml`
+
+**Date:** YAML crate migration · **Status:** accepted
+
+The three YAML files the app reads and writes (`config.yaml`, descriptor files,
+`state.yaml`) keep the YAML format, but the implementation moves from
+`serde_yaml 0.9` (archived by its author, RUSTSEC-2024-0449 "unmaintained" warning
+through its `unsafe-libyaml` dependency) to `serde-saphyr 3.1`:
+
+- **Safe Rust, actively maintained.** `serde-saphyr` is not a fork of `serde_yaml`
+  (it shares no code with it) and is built on `granit-parser`, fuzz-tested and
+  `unsafe`-denying; it had a recent release cadence at migration time. The migration
+  clears the only `cargo audit` warning the repository had.
+- **API mapping.** `serde_yaml::from_str` maps to `serde_saphyr::from_str` (typed,
+  zero-copy); `serde_yaml::to_string` has no direct equivalent — `serde-saphyr`
+  exposes writers, so `persist.rs` and `descriptor.rs` each wrap
+  `serde_saphyr::to_fmt_writer` into a small private `to_yaml_string` helper.
+- **No format change by intent.** The files stay hand-editable YAML; a round-trip
+  between the old and new writer was not preserved field-for-field (e.g. quoting
+  and empty-container spellings may differ), which is harmless: every save rewrites
+  the whole file, and the ~30 existing config/descriptor/persist tests, including
+  corrupt-file fallbacks, pass unchanged.
