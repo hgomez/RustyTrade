@@ -11,8 +11,8 @@
 # (amd64 + arm64) so a moved tag cannot poison the build; bump deliberately
 # with `skopeo inspect --raw docker://debian:13-slim | sha256sum`.
 
-FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
-# debian:13-slim, pinned 2026-12-02
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS build
+# debian:13-slim, pinned 2026-12-22
 
 # Rust 1.100 via rustup-init, verified against pinned SHA-256 checksums
 # (never pipe a remote script to a shell). Same values as the
@@ -64,8 +64,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked && \
     cp /build/target/release/rustytrade /usr/local/bin/rustytrade
 
-FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-# debian:13-slim, pinned 2026-12-02
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+# debian:13-slim, pinned 2026-12-22
 
 # ca-certificates for the Yahoo HTTPS endpoints; the Wayland/X11 client
 # libraries are the ones winit dlopen()s at run time (Wayland and X11
