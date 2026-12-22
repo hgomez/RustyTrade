@@ -113,7 +113,7 @@ jobs:
     # arm64) so a moved tag cannot poison the release; bump deliberately with
     # `skopeo inspect --raw docker://debian:12 | sha256sum`.
     runs-on: ${{ matrix.os }}
-    container: debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 # debian:12, pinned 2026-12-02
+    container: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 # debian:12, pinned 2026-12-22
     strategy:
       fail-fast: false
       matrix:
