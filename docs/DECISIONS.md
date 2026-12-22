@@ -877,3 +877,32 @@ the result will be verified (the verification checklist of AGENTS.md).
   documentation updates, version bumps, single-dependency refreshes.
 - **Where it lives:** `AGENTS.md`, "Workflow: plan before code"; this entry
   records the decision, the file states the rule.
+
+## D-030 — Docker workflow: GHCR credentials encrypted via an ephemeral `pass` store
+
+**Date:** 2026-12-22 · **Status:** accepted
+
+The `docker.yml` login steps (`build` and `publish` jobs) wire an ephemeral
+`pass` store as the Docker credential helper for `ghcr.io` only
+(`credHelpers` in `~/.docker/config.json`) instead of letting `docker login`
+store the job-scoped `GITHUB_TOKEN` as base64 in the plaintext
+`config.json` — which is what triggers the Docker CLI "Your credentials are
+stored unencrypted" warning on every run.
+
+- **Why not accept the warning:** the fix is cheap and self-contained; an
+  unencrypted credential file in the runner home is an avoidable footgun if
+  the workflow ever grows steps that archive or ship `~/.docker`.
+- **Why not `docker/login-action`:** it performs the same `docker login`
+  internally and emits the same warning (verified in its `src/docker.ts`);
+  it would also add a third-party action to the Plumber allowlist for no
+  behavioral gain.
+- **Mechanics:** the step installs `gnupg2`, `pass` and
+  `golang-docker-credential-helpers` (which provides `docker-credential-pass`,
+  absent from the runner image, which only ships the ECR helper), generates a
+  no-passphrase RSA key in the runner's `~/.gnupg`, initializes the pass
+  store with it and logs in over `--password-stdin` as before. Nothing
+  durable is created: the key and store live in the ephemeral job VM and a
+  `Log out of GHCR` step (`if: always()`) erases the credential at the end.
+  The token is never passed on the command line.
+- **Scope:** `ghcr.io` only, via `credHelpers` — the preinstalled ECR helper
+  and any other registry resolution are untouched.
