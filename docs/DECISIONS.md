@@ -530,7 +530,7 @@ Two workflows (mirroring the hgomez/teddy setup):
 
 - **`ci.yml`** — one job for format, build, tests and clippy
   (`cargo clippy --all-targets -- -D warnings`, the repo's checklist), one for the
-  RustSec audit (`cargo audit`). Toolchain pinned to 1.100 via preinstalled rustup
+  RustSec audit (`cargo audit`). Toolchain pinned to 1.101 via preinstalled rustup
   (no third-party toolchain action downloading from a mutable source);
   `libxkbcommon-dev`/`libwayland-dev` installed for the build (the documented Linux
   requirements — winit/xkbcommon dlopen at run time, the headers just keep
@@ -723,7 +723,7 @@ packages alongside the tarballs, from the same prebuilt binaries (no
   through Ubuntu 26.04; RHEL 9 (glibc 2.34) is below the baseline and not
   supported.
 - **Workflow shape:** the Linux builds move to a dedicated `build-linux` job
-  (container + apt bootstrap of Rust 1.100 and `rpm`); the `release` job
+  (container + apt bootstrap of Rust 1.101 and `rpm`); the `release` job
   needs both jobs and uploads everything unchanged (all artifacts land in
   the same `dist/` layout with sibling `.sha256` files).
 - The packaging steps were exercised end-to-end in a local `debian:12`
@@ -740,7 +740,7 @@ packages alongside the tarballs, from the same prebuilt binaries (no
   same `debian:13-slim` base, pinned by the digest of its manifest list (like
   the `debian:12` build container in the release workflow), so the binary is
   compiled against exactly the glibc its runtime image ships. The build stage
-  installs the same toolchain as the release workflow (Rust 1.100 via
+  installs the same toolchain as the release workflow (Rust 1.101 via
   checksum-verified `rustup-init`, same SHA-256 values — the Dockerfile and
   `release.yml` must be bumped together); the runtime stage carries the
   binary plus the Wayland/X11 libraries winit `dlopen()`s — the same list as
