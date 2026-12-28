@@ -4,7 +4,7 @@ Everything you need to build the app locally and cut a GitHub release.
 
 ## Prerequisites
 
-- Rust stable (edition 2024). The CI pins toolchain `1.100` (see
+- Rust stable (edition 2024). The CI pins toolchain `1.101` (see
   `.github/workflows/ci.yml`); any recent stable works.
 - Linux: `libxkbcommon-devel` and `libwayland-devel` (Fedora: `sudo dnf install
   libxkbcommon-devel wayland-devel`; Debian/Ubuntu: `apt-get install
@@ -32,7 +32,7 @@ cargo run -- --snap target/rustytrade.png --tree target/rustytrade.tree
 
 The [`Dockerfile`](Dockerfile) is a two-stage build on a digest-pinned
 `debian:13-slim` base: the build stage installs the same toolchain as the
-release workflow (Rust 1.100 via checksum-verified `rustup-init`), the runtime
+release workflow (Rust 1.101 via checksum-verified `rustup-init`), the runtime
 stage ships the binary with exactly the Wayland/X11 libraries winit dlopen()s.
 
 Build locally (host architecture only, ~5 minutes):
